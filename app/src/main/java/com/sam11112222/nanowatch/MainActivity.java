@@ -64,7 +64,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private ScrollView centerScroll;
     private LinearLayout centerPanel, bottomBar;
     private Button primaryBtn, recordBtn, zoomBtn, wifiSettingsBtn, manualContinueBtn;
-    private Button scanBtn, cancelScanBtn;
+    private Button scanBtn, cancelScanBtn, rotateBtn;
     private VideoDecoder decoder;
     private BleLink ble;
     private Datalink datalink;
@@ -76,7 +76,21 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
 
     private ConnectivityManager connectivity;
     private ConnectivityManager.NetworkCallback wifiCallback;
+    private ConnectivityManager.NetworkCallback monitorCallback;
     private Network boundNetwork;
+    private WifiManager.WifiLock wifiLock;
+    // Internal connect rounds: one tap retries by itself (see SessionPolicy).
+    private int connectRound = 1;
+    private long connectStartedAt = 0;
+    private volatile boolean awaitingCameraNetwork = false;
+    private int recoveryGeneration = 0;
+    private long lastRecoveryAt = 0;
+    private int ipWaitGeneration = 0;
+    private boolean retryPending = false;
+    private long awaitingSince = 0;
+    // Picture rotation: manual choice (-1 = auto) wins over stream metadata.
+    private int manualRotation = SessionPolicy.ROTATION_AUTO;
+    private int autoRotation = 0;
     /** Latest network diagnostics (Wi-Fi name/IP/gateway/bind result), shown small-print. */
     private volatile String networkDiag = "";
     private volatile String datalinkDiag = "";
@@ -113,7 +127,18 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         connectivity = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        manualRotation = prefs().getInt("manualRotation", SessionPolicy.ROTATION_AUTO);
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext()
+                    .getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                wifiLock = wm.createWifiLock(
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "NanoWatch");
+                wifiLock.setReferenceCounted(false);
+            }
+        } catch (Exception ignored) {}
         buildUi();
+        registerNetworkMonitor();
         decoder = new VideoDecoder(new VideoDecoder.Listener() {
             @Override public void onVideoSize(int w, int h) {
                 ui.post(() -> { videoW = w; videoH = h; applyTransform(); updateStatus(); });
@@ -123,6 +148,12 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             }
             @Override public void onFirstFrame() {
                 ui.post(() -> markStreaming());
+            }
+            @Override public void onVideoRotation(int degrees) {
+                ui.post(() -> {
+                    autoRotation = SessionPolicy.normalizeRotation(degrees);
+                    applyTransform();
+                });
             }
         });
         decoder.start();
@@ -356,7 +387,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         centerPanel.addView(wifiSettingsBtn);
         manualContinueBtn = button("已连上，继续");
         manualContinueBtn.setVisibility(View.GONE);
-        manualContinueBtn.setOnClickListener(v -> { wantConnected = true; startDatalink(); });
+        manualContinueBtn.setOnClickListener(v -> { wantConnected = true; acquireWifiLock(); resetConnectRounds(); startDatalink(); });
         centerPanel.addView(manualContinueBtn);
         scanBtn = quietButton("扫描端口连接");
         scanBtn.setVisibility(View.GONE);
@@ -434,6 +465,42 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         bp.bottomMargin = dp(18);
         root.addView(bottomBar, bp);
 
+        // Rotate button: right edge, vertically centred, ALWAYS visible
+        // while connecting/streaming (never part of the auto-hide controls).
+        // Tap cycles 0 -> 90 -> 180 -> 270; long-press returns to auto.
+        rotateBtn = new Button(this);
+        rotateBtn.setText("\u21BB");
+        rotateBtn.setTextSize(18);
+        rotateBtn.setTextColor(Color.WHITE);
+        rotateBtn.setAllCaps(false);
+        rotateBtn.setBackground(circle(0x59000000, 0x40FFFFFF));
+        rotateBtn.setMinWidth(0);
+        rotateBtn.setMinimumWidth(0);
+        rotateBtn.setMinHeight(0);
+        rotateBtn.setMinimumHeight(0);
+        rotateBtn.setPadding(0, 0, 0, 0);
+        rotateBtn.setVisibility(View.GONE);
+        rotateBtn.setOnClickListener(v -> {
+            int effective = SessionPolicy.effectiveRotation(manualRotation, autoRotation);
+            manualRotation = SessionPolicy.nextRotation(effective);
+            prefs().edit().putInt("manualRotation", manualRotation).apply();
+            panX = 0; panY = 0;
+            applyTransform();
+            toast("画面旋转 " + manualRotation + "°（长按恢复自动）");
+        });
+        rotateBtn.setOnLongClickListener(v -> {
+            manualRotation = SessionPolicy.ROTATION_AUTO;
+            prefs().edit().putInt("manualRotation", manualRotation).apply();
+            panX = 0; panY = 0;
+            applyTransform();
+            toast("画面方向：自动");
+            return true;
+        });
+        FrameLayout.LayoutParams rotLp = new FrameLayout.LayoutParams(dp(38), dp(38));
+        rotLp.gravity = Gravity.CENTER_VERTICAL | Gravity.END;
+        rotLp.rightMargin = dp(8);
+        root.addView(rotateBtn, rotLp);
+
         GestureDetector gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDoubleTap(MotionEvent e) {
                 fillMode = !fillMode;
@@ -475,6 +542,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         boolean wasStreaming = streaming;
         streaming = true;
         reconnectAttempts = 0;
+        connectRound = 1;
+        awaitingCameraNetwork = false;
         stallKeyframeRequests = 0;
         hideCenter();
         updateStatus();
@@ -518,28 +587,26 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         return cancelScanBtn.getVisibility() == View.VISIBLE;
     }
 
-    /** Fit: whole 16:9 frame inscribed in the circle. Fill: height fills screen, drag to pan. */
+    /**
+     * Fit: whole frame inscribed in the circle. Fill: cover, drag to pan.
+     * Rotation (manual button or stream metadata) swaps the effective
+     * aspect, so a portrait picture fits height-first in the round screen.
+     */
     private void applyTransform() {
         int vw = texture.getWidth(), vh = texture.getHeight();
         if (vw == 0 || vh == 0 || videoW == 0 || videoH == 0) return;
-        float aspect = (float) videoW / videoH;
-        float drawW, drawH;
-        if (fillMode) {
-            drawH = vh;
-            drawW = drawH * aspect;
-            if (drawW < vw) { drawW = vw; drawH = drawW / aspect; }
-        } else {
-            float d = Math.min(vw, vh);
-            drawW = d * aspect / (float) Math.sqrt(aspect * aspect + 1);
-            drawH = drawW / aspect;
-        }
-        float maxPanX = Math.max(0, (drawW - vw) / 2f);
-        float maxPanY = Math.max(0, (drawH - vh) / 2f);
+        int rotation = SessionPolicy.effectiveRotation(manualRotation, autoRotation);
+        float[] bound = SessionPolicy.boundingSize(vw, vh, videoW, videoH, rotation, fillMode);
+        float[] draw = SessionPolicy.drawSize(vw, vh, videoW, videoH, rotation, fillMode);
+        float maxPanX = Math.max(0, (bound[0] - vw) / 2f);
+        float maxPanY = Math.max(0, (bound[1] - vh) / 2f);
         panX = Math.max(-maxPanX, Math.min(maxPanX, panX));
         panY = Math.max(-maxPanY, Math.min(maxPanY, panY));
         Matrix m = new Matrix();
-        m.setScale(drawW / vw, drawH / vh);
-        m.postTranslate((vw - drawW) / 2f + panX, (vh - drawH) / 2f + panY);
+        m.setTranslate(-vw / 2f, -vh / 2f);
+        m.postScale(draw[0] / vw, draw[1] / vh);
+        if (rotation != 0) m.postRotate(rotation);
+        m.postTranslate(vw / 2f + panX, vh / 2f + panY);
         texture.setTransform(m);
     }
 
@@ -664,6 +731,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             lp.setMargins(dp(4), dp(3), dp(4), dp(3));
             primaryBtn.setLayoutParams(lp);
         }
+        // Rotate button never auto-hides while a session is wanted.
+        rotateBtn.setVisibility(wantConnected ? View.VISIBLE : View.GONE);
         zoomBtn.setVisibility(streaming ? View.VISIBLE : View.GONE);
         zoomBtn.setText(fillMode ? "\u2296" : "\u2295");
         recordBtn.setVisibility(streaming ? View.VISIBLE : View.GONE);
@@ -686,25 +755,63 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
 
     private SharedPreferences prefs() { return getSharedPreferences("nano", MODE_PRIVATE); }
 
+    private void resetConnectRounds() {
+        connectRound = 1;
+        connectStartedAt = System.currentTimeMillis();
+        recoveryGeneration++;
+        retryPending = false;
+        awaitingCameraNetwork = false;
+    }
+
+    private void acquireWifiLock() {
+        // Low-latency WifiLock for the whole session: keeps the radio awake
+        // and makes ColorOS less eager to roam away from the camera AP
+        // (which has no internet, so the system loves to leave it).
+        // MulticastLock is deliberately not held: the datalink is unicast
+        // UDP to our own address/port, no multicast is involved.
+        try { if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire(); }
+        catch (Exception ignored) {}
+    }
+
+    private void releaseWifiLock() {
+        try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); }
+        catch (Exception ignored) {}
+    }
+
     private void startConnect() {
         if (!ensurePermissions()) return;
         wantConnected = true;
         streaming = false;
         reconnectAttempts = 0;
+        resetConnectRounds();
+        acquireWifiLock();
         updateStatus(); updateButtons();
         if (BuildVariant.MANUAL_WIFI) {
             showCenter("正在连接相机（192.168.2.1）…\n若一直连不上，请先在 Wi-Fi 设置里\n确认已连上相机热点", true);
             startDatalink();
+        } else if (cameraNetworkScore(findCameraNetwork()) >= 90) {
+            // Already on the camera Wi-Fi (e.g. reconnect): skip BLE and go
+            // straight to the datalink — fewer moving parts, faster, and one
+            // less thing to race. Rounds below re-wake over BLE if needed.
+            if (ssid == null) ssid = prefs().getString("ssid", null);
+            if (wifiPassword == null) wifiPassword = prefs().getString("wifiPassword", null);
+            showCenter("正在连接相机…", false);
+            startDatalink();
         } else {
-            String savedAddr = prefs().getString("cameraAddress", null);
-            ble = new BleLink(this, bleListener);
-            ble.start(savedAddr);
+            startBle();
         }
+    }
+
+    private void startBle() {
+        if (ble != null) { ble.close(); ble = null; }
+        String savedAddr = prefs().getString("cameraAddress", null);
+        ble = new BleLink(this, bleListener);
+        ble.start(savedAddr);
     }
 
     private final BleLink.Listener bleListener = new BleLink.Listener() {
         @Override public void onStage(String stage) {
-            ui.post(() -> { if (wantConnected) showCenter(stage, false); });
+            ui.post(() -> { if (wantConnected) showCenter(stage + attemptSuffix(), false); });
         }
         @Override public void onCredentials(String name, String address, String s, String p) {
             ui.post(() -> {
@@ -720,14 +827,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                 // Fall back to saved credentials / manual Wi-Fi if we have them.
                 String savedSsid = prefs().getString("ssid", null);
                 String savedPass = prefs().getString("wifiPassword", null);
-                if (savedSsid != null && savedPass != null) {
+                if (savedSsid != null && savedPass != null
+                        && cameraNetworkScore(findCameraNetwork()) < 90
+                        && connectRound % 3 != 0) {
                     ssid = savedSsid; wifiPassword = savedPass;
                     showCenter(message + "\n\n已保存过相机 Wi-Fi，正在尝试直接连接：\n" + ssid, true);
                     joinCameraWifi();
                 } else {
-                    wantConnected = false;
-                    showCenter(message, false);
-                    updateStatus(); updateButtons();
+                    scheduleConnectRetry(message);
                 }
             });
         }
@@ -735,7 +842,12 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     };
 
     private void joinCameraWifi() {
-        showCenter("正在连接相机 Wi-Fi：\n" + ssid + "\n\n系统弹出确认时请点「连接」", true);
+        if (ssid == null || wifiPassword == null) { startBle(); return; }
+        boundNetwork = null;
+        awaitingCameraNetwork = true;
+        awaitingSince = System.currentTimeMillis();
+        showCenter("正在连接相机 Wi-Fi：\n" + ssid + attemptSuffix()
+                + "\n\n系统弹出确认时请点「连接」", true);
         WifiNetworkSpecifier specifier = new WifiNetworkSpecifier.Builder()
                 .setSsid(ssid)
                 .setWpa2Passphrase(wifiPassword)
@@ -756,34 +868,219 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                         + "将改用逐套接字绑定继续尝试）"));
                 ui.post(() -> {
                     if (!wantConnected) return;
-                    showCenter("Wi-Fi 已连接，正在打开实时画面…", false);
-                    startDatalink(network);
+                    // Do not poke yet: onAvailable can fire before DHCP has
+                    // given us a 192.168.2.x address, and that race is a
+                    // classic "works on the second try" cause.
+                    showCenter("Wi-Fi 已连接，正在打开实时画面…" + attemptSuffix(), false);
+                    waitForCameraIp(network);
                 });
+            }
+            @Override public void onLinkPropertiesChanged(Network network, LinkProperties lp) {
+                if (network.equals(boundNetwork) && hasCameraIp(network)) {
+                    ui.post(() -> {
+                        if (wantConnected && !streaming && awaitingCameraNetwork)
+                            waitForCameraIp(network);
+                    });
+                }
             }
             @Override public void onUnavailable() {
                 ui.post(() -> {
                     if (!wantConnected) return;
-                    showCenter("自动连接 Wi-Fi 失败。\n\n请手动连接：\nWi-Fi 名称：" + ssid
-                            + "\nWi-Fi 密码：" + wifiPassword
-                            + "\n\n在手表 Wi-Fi 设置里连上后，\n回到这里点「已连上相机 Wi-Fi，继续」", true);
+                    scheduleConnectRetry("自动连接 Wi-Fi 失败（系统未接受或相机热点未出现）");
                 });
             }
             @Override public void onLost(Network network) {
                 ui.post(() -> {
-                    if (wantConnected && streaming) {
-                        streaming = false;
-                        showCenter("相机 Wi-Fi 已断开，正在尝试重连…", true);
-                        updateStatus(); updateButtons();
+                    if (!wantConnected) return;
+                    // ColorOS roaming away from the no-internet camera AP.
+                    // The specifier request is re-issued by the recovery
+                    // round; keep the session wanted throughout.
+                    if (network.equals(boundNetwork)) boundNetwork = null;
+                    triggerWifiRecovery();
+                });
+            }
+        };
+        try {
+            // No timeout: the request stays resident for the whole session,
+            // which both holds the camera network and lets the system bring
+            // it back. Releasing it after joining is what let the watch
+            // wander off to a known internet Wi-Fi.
+            connectivity.requestNetwork(request, wifiCallback);
+        } catch (Exception e) {
+            scheduleConnectRetry("请求 Wi-Fi 连接失败：" + e.getMessage());
+        }
+    }
+
+    private String attemptSuffix() {
+        return connectRound > 1
+                ? "\n（正在自动重试，第 " + connectRound + " 次尝试）" : "";
+    }
+
+    private boolean hasCameraIp(Network network) {
+        LinkProperties lp = connectivity.getLinkProperties(network);
+        if (lp == null) return false;
+        for (LinkAddress la : lp.getLinkAddresses()) {
+            InetAddress a = la.getAddress();
+            if (a != null && a.getHostAddress() != null
+                    && a.getHostAddress().startsWith("192.168.2.")
+                    && !"192.168.2.1".equals(a.getHostAddress())) return true;
+        }
+        return false;
+    }
+
+    /** Wait (briefly) for DHCP to hand us a camera-subnet address. */
+    private void waitForCameraIp(Network network) {
+        final int gen = ++ipWaitGeneration;
+        final long deadline = System.currentTimeMillis() + 6000;
+        Runnable poll = new Runnable() {
+            @Override public void run() {
+                if (gen != ipWaitGeneration || !wantConnected || scanning) return;
+                if (hasCameraIp(network) || System.currentTimeMillis() > deadline) {
+                    awaitingCameraNetwork = false;
+                    startDatalink(network);
+                } else {
+                    ui.postDelayed(this, 300);
+                }
+            }
+        };
+        ui.post(poll);
+    }
+
+    /**
+     * The watch left the camera Wi-Fi (system roaming) or the datalink died.
+     * Recover by ourselves: re-join, re-bind, re-poke, re-handshake.
+     */
+    private void triggerWifiRecovery() {
+        if (!wantConnected || scanning) return;
+        long now = System.currentTimeMillis();
+        if (now - lastRecoveryAt < 4000) return; // debounce callback storms
+        lastRecoveryAt = now;
+        boundNetwork = null; // stale network must not re-trigger recovery
+        streaming = false;
+        stopDatalink();
+        updateStatus(); updateButtons();
+        showCenter("Wi-Fi 被系统切换，正在自动重连…" + attemptSuffix()
+                + "\n系统弹出确认时请点「连接」", true, true);
+        scheduleConnectRetry("Wi-Fi 被系统切换");
+    }
+
+    /** One internal retry round; gives up to the failure panel only at the end. */
+    private void scheduleConnectRetry(String reason) {
+        if (!wantConnected || scanning || retryPending) return;
+        streaming = false;
+        updateStatus(); updateButtons();
+        long elapsed = System.currentTimeMillis() - connectStartedAt;
+        if (!SessionPolicy.shouldRetry(connectRound, elapsed)) {
+            finalConnectFailure(reason);
+            return;
+        }
+        connectRound++;
+        retryPending = true;
+        final int gen = ++recoveryGeneration;
+        long delay = SessionPolicy.retryDelayMs(connectRound);
+        showCenter((reason != null && reason.length() <= 24 ? reason + "\n" : "")
+                + "正在连接…第 " + connectRound + " 次尝试"
+                + "\n（不用手动重试，正在自动恢复）", true, true);
+        ui.postDelayed(() -> {
+            if (gen != recoveryGeneration || !wantConnected || scanning) return;
+            retryPending = false;
+            performRecoveryRound();
+        }, delay);
+    }
+
+    private void performRecoveryRound() {
+        Network cameraNet = findCameraNetwork();
+        boolean onSubnet = cameraNetworkScore(cameraNet) >= 90;
+        boolean hasCreds = ssid != null && wifiPassword != null;
+        int action = SessionPolicy.recoveryFor(
+                connectRound, onSubnet, hasCreds, BuildVariant.MANUAL_WIFI);
+        switch (action) {
+            case SessionPolicy.RECOVER_DATALINK:
+                awaitingCameraNetwork = false;
+                startDatalink(cameraNet);
+                break;
+            case SessionPolicy.RECOVER_JOIN_WIFI:
+                joinCameraWifi();
+                break;
+            case SessionPolicy.RECOVER_BLE_WAKE:
+                showCenter("正在通过蓝牙重新唤醒相机…" + attemptSuffix(), false);
+                startBle();
+                break;
+            default: // manual variant: wait for the network to come back
+                awaitingCameraNetwork = true;
+                awaitingSince = System.currentTimeMillis();
+                showCenter("相机 Wi-Fi 已被系统切走。\n\n" + wrongWifiHint()
+                        + "\n请在 Wi-Fi 设置里重新连接相机热点，"
+                        + "连上后这里会自动继续" + attemptSuffix(), true, true);
+                pollForCameraNetwork(recoveryGeneration);
+                break;
+        }
+    }
+
+    /** Backstop poll while waiting for the camera Wi-Fi to reappear. */
+    private void pollForCameraNetwork(final int gen) {
+        ui.postDelayed(() -> {
+            if (gen != recoveryGeneration || !wantConnected || streaming
+                    || scanning || !awaitingCameraNetwork) return;
+            Network n = findCameraNetwork();
+            if (cameraNetworkScore(n) >= 90) {
+                awaitingCameraNetwork = false;
+                waitForCameraIp(n);
+            } else if (System.currentTimeMillis() - connectStartedAt
+                    < SessionPolicy.CONNECT_DEADLINE_MS) {
+                pollForCameraNetwork(gen);
+            } else {
+                scheduleConnectRetry("等待相机 Wi-Fi 超时");
+            }
+        }, 3000);
+    }
+
+    private void finalConnectFailure(String reason) {
+        retryPending = false;
+        streaming = false;
+        awaitingCameraNetwork = false;
+        if (!BuildVariant.MANUAL_WIFI && ssid != null) {
+            showCenter("多次自动重连仍失败：" + reason
+                    + "\n\n请确认相机开机、手机 DJI Mimo 已关闭。\n可手动连接 Wi-Fi 后继续：\n"
+                    + "名称：" + ssid + "\n密码：" + wifiPassword, true, true);
+        } else {
+            showCenter("连接失败：" + reason
+                    + "\n\n" + wrongWifiHint()
+                    + "\n确认连上相机热点、手机 DJI Mimo 已关闭后，点「已连上，继续」", true, true);
+        }
+        updateStatus(); updateButtons();
+    }
+
+    /** Watch every Wi-Fi network so roaming away/back is noticed at once. */
+    private void registerNetworkMonitor() {
+        if (monitorCallback != null) return;
+        monitorCallback = new ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(Network network) {
+                ui.post(() -> {
+                    if (!wantConnected || streaming || scanning) return;
+                    if (awaitingCameraNetwork
+                            && cameraNetworkScore(network) >= 90) {
+                        awaitingCameraNetwork = false;
+                        recoveryGeneration++; // cancel pending retry round
+                        waitForCameraIp(network);
+                    }
+                });
+            }
+            @Override public void onLost(Network network) {
+                ui.post(() -> {
+                    if (!wantConnected || scanning) return;
+                    if (network.equals(boundNetwork)) {
+                        boundNetwork = null;
+                        triggerWifiRecovery();
                     }
                 });
             }
         };
         try {
-            connectivity.requestNetwork(request, wifiCallback, 45000);
-        } catch (Exception e) {
-            showCenter("请求 Wi-Fi 连接失败：" + e.getMessage()
-                    + "\n\n请手动连接：\nWi-Fi 名称：" + ssid + "\nWi-Fi 密码：" + wifiPassword, true);
-        }
+            connectivity.registerNetworkCallback(new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(),
+                    monitorCallback);
+        } catch (Exception ignored) {}
     }
 
     private void releaseWifiCallback() {
@@ -817,32 +1114,31 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
      */
     private void startDatalink(Network preferred) {
         Network network = preferred != null ? preferred : findCameraNetwork();
-        if (network == null) {
-            String current = describeCurrentWifi();
-            setNetworkDiag(current);
-            showCenter("没检测到相机 Wi-Fi 网络。\n\n" + wrongWifiHint()
-                    + "\n请先在 Wi-Fi 设置里连接相机热点"
-                    + (ssid != null ? "「" + ssid + "」" : "（名称见相机无线信息）")
-                    + "，再回来点「已连上，继续」", true);
+        if (network == null || cameraNetworkScore(network) < 90) {
+            // Not on the camera Wi-Fi (never joined, or ColorOS roamed
+            // away): recover by ourselves instead of dead-ending.
+            setNetworkDiag(describeCurrentWifi());
+            if (wantConnected && !scanning) {
+                showCenter("Wi-Fi 被系统切换，正在自动重连…" + attemptSuffix()
+                        + "\n系统弹出确认时请点「连接」", true, true);
+                scheduleConnectRetry("不在相机 Wi-Fi 网段");
+            } else {
+                showCenter("没检测到相机 Wi-Fi 网络。\n\n" + wrongWifiHint()
+                        + "\n请先在 Wi-Fi 设置里连接相机热点"
+                        + (ssid != null ? "「" + ssid + "」" : "（名称见相机无线信息）")
+                        + "，再回来点「已连上，继续」", true);
+            }
             return;
         }
         boolean bound = connectivity.bindProcessToNetwork(network);
         boundNetwork = network;
+        awaitingCameraNetwork = false;
         String info = describeNetwork(network);
-        boolean onCameraSubnet = info.contains("192.168.2.");
         setNetworkDiag(info + "\n进程绑定：" + (bound ? "成功"
-                : "失败（将逐套接字绑定）")
-                + (onCameraSubnet ? "" : "\n⚠ 不在相机网段 192.168.2.x"));
-        if (!onCameraSubnet) {
-            showCenter(wrongWifiHint() + "\n\n仍将尝试连接，但多半收不到画面。\n"
-                    + "请连接相机热点"
-                    + (ssid != null ? "「" + ssid + "」" : "（名称见相机无线信息）")
-                    + " 后点「已连上，继续」", true);
-            // Fall through and try anyway: the user may know better, and the
-            // diagnostics will show exactly what happened.
-        } else {
-            showCenter("正在连接相机（192.168.2.1）…", false);
-        }
+                : "失败（将逐套接字绑定）"));
+        // Datalink enforces the timing: wait 2 s after Wi-Fi join/bind,
+        // then TCP 7001 poke, then UDP 9004 handshake.
+        showCenter("Wi-Fi 已连接，等待相机就绪…" + attemptSuffix(), false);
         stopDatalink();
         decoder.resetFirstFrame();
         datalink = new Datalink(datalinkListener);
@@ -1013,6 +1309,16 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             prefs().edit().putInt("datalinkPort", port).apply();
             android.util.Log.i("NanoWatch", "已保存数据端口 " + port);
         }
+        @Override public void onAttempt(int cycle, int maxCycles) {
+            ui.post(() -> {
+                if (wantConnected && !streaming && !scanning)
+                    showCenter("Wi-Fi 已连接，等待相机就绪…"
+                            + (connectRound > 1 || cycle > 1
+                                ? "\n正在连接…第 " + connectRound + " 次尝试"
+                                  + (cycle > 1 ? "（内部第 " + cycle + "/" + maxCycles + " 轮）" : "")
+                                : ""), false);
+            });
+        }
         @Override public void onSessionFailed(String reason) {
             ui.post(() -> onDatalinkFailed(reason));
         }
@@ -1024,28 +1330,34 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     };
 
     private void onDatalinkFailed(String reason) {
-        if (!wantConnected) return;
+        if (!wantConnected || scanning) return;
         streaming = false;
         reconnectAttempts++;
         updateStatus(); updateButtons();
-        if (reconnectAttempts <= 3) {
-            showCenter("连接中断：" + reason + "\n\n正在自动重连（第 " + reconnectAttempts + " 次）…", true, true);
-            ui.postDelayed(() -> { if (wantConnected) startDatalink(); }, 1500L * reconnectAttempts);
-        } else if (!BuildVariant.MANUAL_WIFI && ssid != null) {
-            showCenter("多次重连失败：" + reason
-                    + "\n\n请确认相机开机、手机 DJI Mimo 已关闭。\n可手动连接 Wi-Fi 后继续：\n"
-                    + "名称：" + ssid + "\n密码：" + wifiPassword, true, true);
-            reconnectAttempts = 0;
-        } else {
-            showCenter("连接失败：" + reason
-                    + "\n\n" + wrongWifiHint()
-                    + "\n确认连上相机热点、手机 DJI Mimo 已关闭后，点「已连上，继续」", true, true);
-            reconnectAttempts = 0;
-        }
+        // Internal rounds keep trying (re-join / BLE re-wake / re-poke with
+        // the 2 s -> 7001 -> 9004 order) instead of handing the failure
+        // back to Sam to tap again.
+        scheduleConnectRetry(reason);
     }
 
     private void tickWatchdog() {
-        if (scanning || !wantConnected || datalink == null || !datalink.ready) return;
+        if (recordState == 2) updateStatus();
+        if (scanning || !wantConnected) return;
+        if (awaitingCameraNetwork && !BuildVariant.MANUAL_WIFI
+                && awaitingSince > 0
+                && System.currentTimeMillis() - awaitingSince > 25000) {
+            awaitingSince = System.currentTimeMillis();
+            scheduleConnectRetry("等待相机 Wi-Fi 出现超时");
+            return;
+        }
+        // Roaming check: bound network gone / no longer on camera subnet.
+        if ((streaming || datalink != null) && boundNetwork != null
+                && cameraNetworkScore(boundNetwork) < 90
+                && cameraNetworkScore(findCameraNetwork()) < 90) {
+            triggerWifiRecovery();
+            return;
+        }
+        if (datalink == null || !datalink.ready) return;
         long now = System.currentTimeMillis();
         long lastVideo = datalink.lastVideoAt;
         if (streaming && lastVideo > 0 && now - lastVideo > 2500
@@ -1058,16 +1370,15 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             } else {
                 stallKeyframeRequests = 0;
                 streaming = false;
-                showCenter("画面长时间无更新，正在重启连接…", true);
+                showCenter("画面长时间无更新，正在自动重连…", true);
                 updateStatus(); updateButtons();
-                startDatalink();
+                scheduleConnectRetry("画面长时间无更新");
             }
         } else if (!streaming && datalink.lastPacketAt > 0
                 && now - datalink.lastPacketAt > 8000) {
-            showCenter("相机长时间无回应，正在重启连接…", true);
-            startDatalink();
+            showCenter("相机长时间无回应，正在自动重连…", true);
+            scheduleConnectRetry("相机长时间无回应");
         }
-        if (recordState == 2) updateStatus();
     }
 
     private void onRecordPressed() {
@@ -1107,6 +1418,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         wantConnected = true;
         streaming = false;
         reconnectAttempts = 0;
+        acquireWifiLock();
         scanNetwork = network;
         boundNetwork = network;
         boolean bound = connectivity.bindProcessToNetwork(network);
@@ -1200,6 +1512,11 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
 
     private void disconnectAll(String message) {
         wantConnected = false;
+        recoveryGeneration++;
+        ipWaitGeneration++;
+        retryPending = false;
+        awaitingCameraNetwork = false;
+        releaseWifiLock();
         streaming = false;
         cancelAutoHide();
         controlsVisible = true;
@@ -1261,6 +1578,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     @Override protected void onDestroy() {
         ui.removeCallbacks(watchdog);
         wantConnected = false;
+        recoveryGeneration++;
+        ipWaitGeneration++;
+        releaseWifiLock();
+        if (monitorCallback != null) {
+            try { connectivity.unregisterNetworkCallback(monitorCallback); }
+            catch (Exception ignored) {}
+            monitorCallback = null;
+        }
         stopPortScan();
         stopDatalink();
         if (ble != null) ble.close();

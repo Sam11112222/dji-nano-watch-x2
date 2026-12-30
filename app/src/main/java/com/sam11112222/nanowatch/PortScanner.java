@@ -169,6 +169,13 @@ public final class PortScanner {
     public void run() {
         try {
             host = InetAddress.getByName(hostName);
+            // Same hard timing as a normal connect: Wi-Fi already joined and
+            // bound by the Activity, wait 2 s for the camera to be ready,
+            // then TCP 7001 poke, only then UDP handshakes (9004 first).
+            listener.onLog("Wi-Fi 已连接，等待相机就绪 2 秒后发送 7001 唤醒包");
+            try { Thread.sleep(Datalink.POKE_DELAY_MS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            if (stopped) { finishCancelled(); return; }
             poke(7001);
             openUdpSocket();
 

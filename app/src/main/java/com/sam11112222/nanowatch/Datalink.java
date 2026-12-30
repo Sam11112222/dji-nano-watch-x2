@@ -30,6 +30,8 @@ public final class Datalink {
         default void onDiagnostics(String diag) {}
         /** Handshake succeeded on this port; the app saves it for next time. */
         default void onPortConnected(int port) {}
+        /** Internal connect cycle (re-poke + re-handshake), 1-based. */
+        default void onAttempt(int cycle, int maxCycles) {}
     }
 
     /**
@@ -78,6 +80,7 @@ public final class Datalink {
     public volatile long lastPacketAt = 0;
     public volatile boolean ready = false;
     private DatalinkProtocol.FrameAssembler assembler;
+    private volatile String silenceReason = null;
 
     public Datalink(Listener listener) { this(listener, CAMERA_HOST); }
 
@@ -116,10 +119,10 @@ public final class Datalink {
             throws IOException {
         try (Socket tcp = new Socket()) {
             if (binder != null) binder.bind(tcp);
-            tcp.connect(new InetSocketAddress(hostName, tcpPort), 1500);
+            tcp.connect(new InetSocketAddress(hostName, tcpPort), 900);
             tcp.getOutputStream().write(Duml.pairingMessage().encode());
             tcp.getOutputStream().flush();
-            Thread.sleep(400);
+            Thread.sleep(250);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
@@ -133,17 +136,14 @@ public final class Datalink {
 
     public boolean isStopped() { return stopped; }
 
+    /** Internal re-poke/re-handshake cycles before giving up to the UI. */
+    static final int MAX_CYCLES = 3;
+    /** Settle delay after Wi-Fi join/bind, before the TCP 7001 poke. */
+    static final long POKE_DELAY_MS = 2000L;
+
     /** Blocking session loop; run on a worker thread. */
     public void run() {
         try {
-            try {
-                poke(hostName, socketBinder);
-                pokeResult = "唤醒包 TCP 7001：成功";
-                listener.onLog("已发送唤醒包（TCP 7001）");
-            } catch (IOException e) {
-                pokeResult = "唤醒包 TCP 7001：失败 " + e.getMessage();
-                listener.onLog("唤醒包发送失败，继续尝试 UDP：" + e.getMessage());
-            }
             host = InetAddress.getByName(hostName);
             sock = new DatagramSocket();
             if (socketBinder != null) {
@@ -163,14 +163,43 @@ public final class Datalink {
             int[] portOrder = PortScanner.datalinkPortOrder(preferredPort);
             boolean connected = false;
             StringBuilder tried = new StringBuilder();
-            for (int i = 0; i < portOrder.length && !stopped; i++) {
-                int port = portOrder[i];
-                if (i > 0) listener.onLog(portOrder[i - 1] + " 握手无回应，尝试端口 " + port);
-                if (tried.length() > 0) tried.append("、");
-                tried.append(port);
-                if (handshake(port, i == 0 ? 20 : 12)) { connected = true; break; }
+            // One tap must not depend on the camera AP/DHCP/datalink all
+            // being ready in the same instant: cycle re-poke + handshake a
+            // few times with growing pauses. On the real watch the first
+            // cycle often races the AP waking up and only a later one lands.
+            for (int cycle = 1; cycle <= MAX_CYCLES && !stopped && !connected; cycle++) {
+                listener.onAttempt(cycle, MAX_CYCLES);
+                // Hard timing rule (Sam, from real-watch testing): after the
+                // Wi-Fi is up and bound, wait a full 2 s for the camera to
+                // be ready, THEN send the TCP 7001 poke, and only after the
+                // poke send the UDP 9004 handshake. Never 9004 before or
+                // alongside 7001. Every retry cycle keeps this order.
+                try { Thread.sleep(POKE_DELAY_MS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                if (stopped) return;
+                try {
+                    poke(hostName, socketBinder);
+                    pokeResult = "唤醒包 TCP 7001：成功";
+                    listener.onLog("已发送唤醒包（TCP 7001，第 " + cycle + " 轮）");
+                } catch (IOException e) {
+                    pokeResult = "唤醒包 TCP 7001：失败 " + e.getMessage();
+                    listener.onLog("唤醒包发送失败，继续尝试 UDP：" + e.getMessage());
+                }
+                emitDiagnostics();
+                for (int i = 0; i < portOrder.length && !stopped; i++) {
+                    int port = portOrder[i];
+                    if (cycle == 1) {
+                        if (tried.length() > 0) tried.append("、");
+                        tried.append(port);
+                    }
+                    int attempts = cycle == 1 ? (i == 0 ? 16 : 8) : (i == 0 ? 12 : 6);
+                    if (handshake(port, attempts)) { connected = true; break; }
+                }
+                if (!connected && cycle < MAX_CYCLES && !stopped)
+                    listener.onLog("第 " + cycle + " 轮握手无回应，下一轮重新等就绪→7001→9004");
             }
             if (!connected) {
+                if (stopped) return;
                 activePort = portOrder[0];
                 emitDiagnostics();
                 throw new IOException("相机没有回应 UDP 握手（已试端口 " + tried
@@ -187,11 +216,13 @@ public final class Datalink {
             ack.setDaemon(true);
             ack.start();
             receiveLoop();
-            if (!stopped) listener.onSessionFailed("与相机的连接已断开");
+            if (!stopped) listener.onSessionFailed(silenceReason != null
+                    ? silenceReason : "与相机的连接已断开");
         } catch (Exception e) {
             if (!stopped) listener.onSessionFailed(String.valueOf(e.getMessage()));
         } finally {
             ready = false;
+            stopped = true;
             if (sock != null) sock.close();
         }
     }

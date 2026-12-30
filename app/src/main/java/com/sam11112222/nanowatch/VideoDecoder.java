@@ -13,6 +13,8 @@ import java.util.concurrent.TimeUnit;
 public final class VideoDecoder {
     public interface Listener {
         void onVideoSize(int width, int height);
+        /** Rotation metadata from the stream, degrees clockwise (0 if none). */
+        default void onVideoRotation(int degrees) {}
         void onDecoderError(String message);
         void onFirstFrame();
     }
@@ -28,6 +30,7 @@ public final class VideoDecoder {
     private volatile Surface surface;
     private Thread thread;
     private int currentCodec = -1;
+    private int configuredW = 0, configuredH = 0;
     private volatile boolean firstFrameSent = false;
     public volatile int dropped = 0;
 
@@ -74,12 +77,24 @@ public final class VideoDecoder {
                     continue;
                 }
                 if (surface == null || !surface.isValid()) continue;
-                if (codec == null || au.codec != currentCodec) {
+                // Portrait shooting may switch the stream to 720x1280 (or
+                // back). The SPS in each keyframe says the true size; when
+                // it changes, rebuild the codec at the new size instead of
+                // stretching the old 1280x720 configuration.
+                int[] spsSize = au.codec == Nal.CODEC_AVC
+                        ? Nal.avcSpsDimensions(au.data) : null;
+                boolean sizeChanged = spsSize != null
+                        && (spsSize[0] != configuredW || spsSize[1] != configuredH);
+                if (codec == null || au.codec != currentCodec || sizeChanged) {
                     if (codec != null) { try { codec.stop(); codec.release(); } catch (Exception ignored) {} }
                     firstFrameSent = false;
-                    codec = createCodec(au);
+                    int w = spsSize != null ? spsSize[0] : 1280;
+                    int h = spsSize != null ? spsSize[1] : 720;
+                    codec = createCodec(au, w, h);
                     currentCodec = au.codec;
-                    if (codec == null) continue;
+                    configuredW = w; configuredH = h;
+                    if (codec == null) { configuredW = 0; configuredH = 0; continue; }
+                    listener.onVideoSize(w, h);
                 }
                 int idx = codec.dequeueInputBuffer(5000);
                 if (idx < 0) { dropped++; drain(codec); continue; }
@@ -104,11 +119,11 @@ public final class VideoDecoder {
         }
     }
 
-    private MediaCodec createCodec(Au first) {
+    private MediaCodec createCodec(Au first, int width, int height) {
         try {
             String mime = first.codec == Nal.CODEC_HEVC
                     ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
-            MediaFormat format = MediaFormat.createVideoFormat(mime, 1280, 720);
+            MediaFormat format = MediaFormat.createVideoFormat(mime, width, height);
             if (first.codec == Nal.CODEC_AVC) {
                 byte[] sps = Nal.extractAvcNal(first.data, 7);
                 byte[] pps = Nal.extractAvcNal(first.data, 8);
@@ -143,6 +158,9 @@ public final class VideoDecoder {
                 if (f.containsKey("crop-bottom") && f.containsKey("crop-top"))
                     h = f.getInteger("crop-bottom") - f.getInteger("crop-top") + 1;
                 listener.onVideoSize(w, h);
+                int rotation = f.containsKey(MediaFormat.KEY_ROTATION)
+                        ? f.getInteger(MediaFormat.KEY_ROTATION) : 0;
+                listener.onVideoRotation(rotation);
             } else if (idx >= 0) {
                 // Any output buffer is a decoded frame. Do not gate on
                 // info.size: some devices report size 0 for buffers rendered

@@ -131,6 +131,107 @@ public final class Nal {
         }
     }
 
+    /**
+     * Picture size from the AVC SPS inside an access unit, or null when there
+     * is no SPS / it cannot be parsed. This is how a portrait stream
+     * (720x1280) is told apart from a landscape one (1280x720) before the
+     * decoder reports its output format — the 02/80 status push carries no
+     * orientation field (checked against the osmo-client protocol doc).
+     */
+    public static int[] avcSpsDimensions(byte[] unit) {
+        byte[] sps = extractAvcNal(unit, 7);
+        if (sps == null || sps.length < 8) return null;
+        // Strip start code + NAL header, remove emulation-prevention bytes.
+        ByteArrayOutputStream rbsp = new ByteArrayOutputStream();
+        for (int i = 5; i < sps.length; i++) {
+            if (i + 2 < sps.length && sps[i] == 0 && sps[i + 1] == 0 && sps[i + 2] == 3) {
+                rbsp.write(0); rbsp.write(0); i += 2;
+            } else {
+                rbsp.write(sps[i]);
+            }
+        }
+        BitReader br = new BitReader(rbsp.toByteArray());
+        try {
+            int profile = br.u(8);
+            br.u(8); br.u(8); // constraint flags + level
+            br.ue(); // sps id
+            int chromaFormat = 1;
+            if (profile == 100 || profile == 110 || profile == 122 || profile == 244
+                    || profile == 44 || profile == 83 || profile == 86 || profile == 118
+                    || profile == 128 || profile == 138 || profile == 139 || profile == 134
+                    || profile == 135) {
+                chromaFormat = br.ue();
+                if (chromaFormat == 3) br.u(1); // separate colour plane
+                br.ue(); // bit depth luma - 8
+                br.ue(); // bit depth chroma - 8
+                br.u(1); // qpprime y zero transform bypass
+                if (br.u(1) == 1) return null; // scaling matrices: not parsed
+            }
+            br.ue(); // log2 max frame num - 4
+            int pocType = br.ue();
+            if (pocType == 0) {
+                br.ue();
+            } else if (pocType == 1) {
+                br.u(1); br.se(); br.se();
+                int cycles = br.ue();
+                for (int i = 0; i < cycles; i++) br.se();
+            }
+            br.ue(); // max num ref frames
+            br.u(1); // gaps in frame num allowed
+            int widthMb = br.ue() + 1;
+            int heightMap = br.ue() + 1;
+            int frameMbsOnly = br.u(1);
+            if (frameMbsOnly == 0) br.u(1); // mb adaptive frame field
+            br.u(1); // direct 8x8 inference
+            int cropLeft = 0, cropRight = 0, cropTop = 0, cropBottom = 0;
+            if (br.u(1) == 1) {
+                cropLeft = br.ue(); cropRight = br.ue();
+                cropTop = br.ue(); cropBottom = br.ue();
+            }
+            int width = widthMb * 16;
+            int height = (2 - frameMbsOnly) * heightMap * 16;
+            // Crop units depend on chroma subsampling (4:2:0 -> 2x2 luma).
+            int subW = chromaFormat == 1 || chromaFormat == 2 ? 2 : 1;
+            int subH = chromaFormat == 1 ? 2 : 1;
+            if (chromaFormat == 0) { subW = 1; subH = 2 - frameMbsOnly; }
+            width -= (cropLeft + cropRight) * subW;
+            height -= (cropTop + cropBottom) * subH * (2 - frameMbsOnly);
+            if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return null;
+            return new int[]{width, height};
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Minimal Exp-Golomb bit reader for SPS parsing. */
+    private static final class BitReader {
+        private final byte[] data;
+        private int pos = 0;
+        BitReader(byte[] data) { this.data = data; }
+        int u(int bits) {
+            int v = 0;
+            for (int i = 0; i < bits; i++) {
+                int byteIdx = pos >>> 3;
+                if (byteIdx >= data.length) throw new IndexOutOfBoundsException();
+                v = (v << 1) | ((data[byteIdx] >>> (7 - (pos & 7))) & 1);
+                pos++;
+            }
+            return v;
+        }
+        int ue() {
+            int zeros = 0;
+            while (u(1) == 0) {
+                zeros++;
+                if (zeros > 31) throw new IllegalArgumentException("bad ue");
+            }
+            return (1 << zeros) - 1 + (zeros == 0 ? 0 : u(zeros));
+        }
+        int se() {
+            int v = ue();
+            return (v % 2 == 1) ? (v + 1) / 2 : -v / 2;
+        }
+    }
+
     public static int indexOf(byte[] hay, byte[] needle, int from) {
         outer:
         for (int i = Math.max(0, from); i + needle.length <= hay.length; i++) {

@@ -2,6 +2,7 @@ import com.sam11112222.nanowatch.DatalinkProtocol;
 import com.sam11112222.nanowatch.Duml;
 import com.sam11112222.nanowatch.Nal;
 import com.sam11112222.nanowatch.PortScanner;
+import com.sam11112222.nanowatch.SessionPolicy;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -222,6 +223,87 @@ public final class ProtocolTest {
         check(!PortScanner.isPokeCandidate(7001) && !PortScanner.isPokeCandidate(80)
                 && !PortScanner.isPokeCandidate(554) && !PortScanner.isPokeCandidate(0),
                 "7001/known services/invalid are not poke candidates");
+
+        // ---- 1.4: SPS picture size (portrait vs landscape stream) ----
+        // Real x264 SPS vectors: 1280x720 and 720x1280.
+        byte[] spsLand = hex("000000016764001facd9405005bb011000000300100000030020f1831960");
+        byte[] spsPort = hex("000000016764001facd940b40a1b011000000300100000030020f1831960");
+        int[] dimLand = Nal.avcSpsDimensions(concat(spsLand, idr));
+        check(dimLand != null && dimLand[0] == 1280 && dimLand[1] == 720,
+                "SPS dimensions landscape 1280x720");
+        int[] dimPort = Nal.avcSpsDimensions(concat(spsPort, idr));
+        check(dimPort != null && dimPort[0] == 720 && dimPort[1] == 1280,
+                "SPS dimensions portrait 720x1280");
+        check(Nal.avcSpsDimensions(idr) == null, "no SPS -> no dimensions");
+        check(Nal.avcSpsDimensions(new byte[]{0,0,0,1,0x67,0x64}) == null,
+                "truncated SPS -> no dimensions");
+
+        // ---- 1.4: internal connect rounds ----
+        check(SessionPolicy.MAX_CONNECT_ROUNDS >= 4, "multiple internal connect rounds");
+        check(SessionPolicy.retryDelayMs(1) == 0
+                && SessionPolicy.retryDelayMs(2) > 0
+                && SessionPolicy.retryDelayMs(3) >= SessionPolicy.retryDelayMs(2)
+                && SessionPolicy.retryDelayMs(6) >= SessionPolicy.retryDelayMs(5),
+                "retry backoff grows");
+        check(SessionPolicy.shouldRetry(1, 0)
+                && SessionPolicy.shouldRetry(SessionPolicy.MAX_CONNECT_ROUNDS - 1, 1000)
+                && !SessionPolicy.shouldRetry(SessionPolicy.MAX_CONNECT_ROUNDS, 1000)
+                && !SessionPolicy.shouldRetry(1, SessionPolicy.CONNECT_DEADLINE_MS),
+                "retry stops at round cap and deadline");
+        check(SessionPolicy.recoveryFor(2, true, true, false)
+                == SessionPolicy.RECOVER_DATALINK, "on subnet -> retry datalink");
+        check(SessionPolicy.recoveryFor(2, false, true, false)
+                == SessionPolicy.RECOVER_JOIN_WIFI, "off subnet with creds -> re-join Wi-Fi");
+        check(SessionPolicy.recoveryFor(3, false, true, false)
+                == SessionPolicy.RECOVER_BLE_WAKE, "every 3rd round re-wakes over BLE");
+        check(SessionPolicy.recoveryFor(2, false, false, false)
+                == SessionPolicy.RECOVER_BLE_WAKE, "no creds -> BLE wake");
+        check(SessionPolicy.recoveryFor(2, false, false, true)
+                == SessionPolicy.RECOVER_WAIT_WIFI, "manual variant waits for Wi-Fi");
+        check(SessionPolicy.recoveryFor(2, true, false, true)
+                == SessionPolicy.RECOVER_DATALINK, "manual on subnet -> datalink");
+        check(SessionPolicy.isCameraSubnet("192.168.2.70", "192.168.2.1")
+                && SessionPolicy.isCameraSubnet(null, "192.168.2.1")
+                && !SessionPolicy.isCameraSubnet("192.168.31.50", "192.168.31.1")
+                && !SessionPolicy.isCameraSubnet(null, null),
+                "camera subnet judgement by IP/gateway");
+
+        // ---- 1.4: rotation ----
+        check(SessionPolicy.normalizeRotation(0) == 0
+                && SessionPolicy.normalizeRotation(90) == 90
+                && SessionPolicy.normalizeRotation(450) == 90
+                && SessionPolicy.normalizeRotation(-90) == 270,
+                "rotation normalised to quadrants");
+        check(SessionPolicy.nextRotation(0) == 90
+                && SessionPolicy.nextRotation(90) == 180
+                && SessionPolicy.nextRotation(270) == 0,
+                "rotate button cycles 0-90-180-270-0");
+        check(SessionPolicy.effectiveRotation(SessionPolicy.ROTATION_AUTO, 90) == 90
+                && SessionPolicy.effectiveRotation(180, 90) == 180
+                && SessionPolicy.effectiveRotation(0, 90) == 0,
+                "manual rotation wins over auto");
+        // Fit in the 466 circle: landscape 16:9 corners inside, portrait too.
+        float[] fitLand = SessionPolicy.boundingSize(466, 466, 1280, 720, 0, false);
+        check(fitLand[0] > fitLand[1]
+                && Math.hypot(fitLand[0], fitLand[1]) <= 466.5f,
+                "landscape fit inscribed in circle");
+        float[] fitPort = SessionPolicy.boundingSize(466, 466, 720, 1280, 0, false);
+        check(fitPort[1] > fitPort[0]
+                && Math.hypot(fitPort[0], fitPort[1]) <= 466.5f
+                && Math.abs(fitPort[0] - fitLand[1]) < 1f
+                && Math.abs(fitPort[1] - fitLand[0]) < 1f,
+                "portrait fit inscribed, swapped vs landscape");
+        float[] fitRot = SessionPolicy.boundingSize(466, 466, 1280, 720, 90, false);
+        check(Math.abs(fitRot[0] - fitPort[0]) < 1f
+                && Math.abs(fitRot[1] - fitPort[1]) < 1f,
+                "rotating landscape 90 gives portrait bounding box");
+        float[] drawRot = SessionPolicy.drawSize(466, 466, 1280, 720, 90, false);
+        check(Math.abs(drawRot[0] - fitLand[0]) < 1f
+                && Math.abs(drawRot[1] - fitLand[1]) < 1f,
+                "pre-rotation draw size swaps back");
+        float[] fillPort = SessionPolicy.boundingSize(466, 466, 720, 1280, 0, true);
+        check(fillPort[1] >= 466f && fillPort[0] >= 466f * 0.5f,
+                "portrait fill covers screen height");
 
         System.out.println("ALL " + checks + " CHECKS PASSED");
     }
