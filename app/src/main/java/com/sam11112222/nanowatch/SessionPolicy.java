@@ -61,6 +61,29 @@ public final class SessionPolicy {
         return RECOVER_JOIN_WIFI;
     }
 
+    // ------------------------------------------------------------ manual gate (1.5)
+
+    /**
+     * The camera datalink may only be started/re-tried automatically inside
+     * an attempt Sam explicitly tapped ("已连上，继续" or a port scan) and
+     * only until a picture has streamed. Joining the camera Wi-Fi alone
+     * never auto-connects the camera.
+     */
+    public static boolean mayAutoConnectCamera(boolean attemptActive,
+                                               boolean streamedOnce) {
+        return attemptActive && !streamedOnce;
+    }
+
+    /**
+     * After a disconnect, return to the manual gate and wait for Sam
+     * instead of auto-reconnecting: true once a picture has streamed, and
+     * also before any tapped attempt (Wi-Fi joined but not yet continued).
+     */
+    public static boolean shouldReturnToManualGate(boolean streamedOnce,
+                                                   boolean attemptActive) {
+        return streamedOnce || !attemptActive;
+    }
+
     /** True for an address/gateway pair that looks like the camera AP. */
     public static boolean isCameraSubnet(String ip, String gateway) {
         return (ip != null && ip.startsWith("192.168.2."))

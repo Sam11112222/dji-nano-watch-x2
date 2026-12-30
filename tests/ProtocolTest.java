@@ -305,6 +305,18 @@ public final class ProtocolTest {
         check(fillPort[1] >= 466f && fillPort[0] >= 466f * 0.5f,
                 "portrait fill covers screen height");
 
+        // ---- 1.5: manual gate ----
+        check(!SessionPolicy.mayAutoConnectCamera(false, false),
+                "Wi-Fi joined alone never auto-connects the camera");
+        check(SessionPolicy.mayAutoConnectCamera(true, false),
+                "tapped attempt may retry internally before first frame");
+        check(!SessionPolicy.mayAutoConnectCamera(true, true),
+                "no auto-reconnect after a picture has streamed");
+        check(SessionPolicy.shouldReturnToManualGate(true, true)
+                && SessionPolicy.shouldReturnToManualGate(false, false)
+                && !SessionPolicy.shouldReturnToManualGate(false, true),
+                "disconnect returns to manual gate except inside tapped attempt");
+
         System.out.println("ALL " + checks + " CHECKS PASSED");
     }
 
