@@ -10,6 +10,7 @@ mkdir -p "$OUT"
 SRC=app/src/main/java/com/sam11112222/nanowatch
 "$JAVAC" -encoding UTF-8 -d "$OUT" \
   "$SRC/Duml.java" "$SRC/Nal.java" "$SRC/DatalinkProtocol.java" "$SRC/Datalink.java" \
+  "$SRC/PortScanner.java" \
   tests/ProtocolTest.java tests/FakeCameraTest.java
 "$JAVA" -cp "$OUT" ProtocolTest
 "$JAVA" -cp "$OUT" FakeCameraTest

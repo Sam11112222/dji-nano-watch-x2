@@ -59,10 +59,15 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private ScrollView centerScroll;
     private LinearLayout centerPanel, bottomBar;
     private Button primaryBtn, recordBtn, wifiSettingsBtn, manualContinueBtn;
+    private Button scanBtn, cancelScanBtn;
     private VideoDecoder decoder;
     private BleLink ble;
     private Datalink datalink;
     private Thread datalinkThread;
+    private PortScanner scanner;
+    private Thread scanThread;
+    private Network scanNetwork;
+    private volatile boolean scanning = false;
 
     private ConnectivityManager connectivity;
     private ConnectivityManager.NetworkCallback wifiCallback;
@@ -181,8 +186,16 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         centerPanel.addView(wifiSettingsBtn);
         manualContinueBtn = button("已连上，继续");
         manualContinueBtn.setVisibility(View.GONE);
-        manualContinueBtn.setOnClickListener(v -> startDatalink());
+        manualContinueBtn.setOnClickListener(v -> { wantConnected = true; startDatalink(); });
         centerPanel.addView(manualContinueBtn);
+        scanBtn = button("扫描端口连接");
+        scanBtn.setVisibility(View.GONE);
+        scanBtn.setOnClickListener(v -> startPortScan());
+        centerPanel.addView(scanBtn);
+        cancelScanBtn = button("取消扫描");
+        cancelScanBtn.setVisibility(View.GONE);
+        cancelScanBtn.setOnClickListener(v -> cancelPortScan());
+        centerPanel.addView(cancelScanBtn);
         // Keep the panel inside the round screen's safe area and clear of the
         // bottom bar: side margins ~12% of a 466px screen, top below the status
         // bar, bottom reserved for the bottom buttons so nothing overlaps.
@@ -264,13 +277,20 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
 
     private void showCenter(String message, boolean showWifiButtons) {
+        showCenter(message, showWifiButtons, false);
+    }
+
+    private void showCenter(String message, boolean showWifiButtons, boolean showScanButton) {
         centerText.setText(message);
         centerPanel.setVisibility(View.VISIBLE);
         wifiSettingsBtn.setVisibility(showWifiButtons ? View.VISIBLE : View.GONE);
         manualContinueBtn.setVisibility(showWifiButtons ? View.VISIBLE : View.GONE);
+        scanBtn.setVisibility(showScanButton ? View.VISIBLE : View.GONE);
+        cancelScanBtn.setVisibility(View.GONE);
         // The centre Wi-Fi buttons and the bottom bar would overlap on the
         // round screen; show only one set at a time.
-        bottomBar.setVisibility(showWifiButtons || !controlsVisible ? View.GONE : View.VISIBLE);
+        bottomBar.setVisibility(showWifiButtons || showScanButton || !controlsVisible
+                ? View.GONE : View.VISIBLE);
         refreshDiag();
         centerScroll.post(() -> centerScroll.scrollTo(0, 0));
     }
@@ -309,13 +329,15 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                     + "   （名称以相机无线信息为准，改过设备名\n"
                     + "    就不是 OsmoNano 开头；密码在相机\n"
                     + "    设置/说明书中，或先用直连版获取）\n"
-                    + "3. 回到这里点「连接相机」", true);
+                    + "3. 回到这里点「连接相机」", true, true);
         } else if (saved != null) {
-            showCenter("Nano 取景器\n\n上次相机：" + saved + "\n点「连接相机」一键重连\n\n"
-                    + "请确认相机已开机、手机 DJI Mimo 已关闭", false);
+            int savedPort = prefs.getInt("datalinkPort", 0);
+            showCenter("Nano 取景器\n\n上次相机：" + saved + "\n点「连接相机」一键重连"
+                    + (savedPort > 0 ? "\n已保存数据端口：" + savedPort : "")
+                    + "\n\n请确认相机已开机、手机 DJI Mimo 已关闭", false, true);
         } else {
             showCenter("Nano 取景器\n\n点「连接相机」后将通过蓝牙寻找\nOsmo Nano 并自动连接其 Wi-Fi\n\n"
-                    + "请确认相机已开机、手机 DJI Mimo 已关闭", false);
+                    + "请确认相机已开机、手机 DJI Mimo 已关闭", false, true);
         }
         updateStatus();
         updateButtons();
@@ -511,11 +533,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         }
         stopDatalink();
         datalink = new Datalink(datalinkListener);
-        final Network net = network;
-        datalink.setSocketBinder(new Datalink.SocketBinder() {
-            @Override public void bind(Socket socket) throws IOException { net.bindSocket(socket); }
-            @Override public void bind(DatagramSocket socket) throws IOException { net.bindSocket(socket); }
-        });
+        datalink.setSocketBinder(socketBinderFor(network));
+        datalink.setPreferredPort(prefs().getInt("datalinkPort", 0));
         datalinkThread = new Thread(datalink::run, "datalink");
         datalinkThread.setDaemon(true);
         datalinkThread.start();
@@ -526,25 +545,44 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         Network best = null;
         int bestScore = -1;
         for (Network n : connectivity.getAllNetworks()) {
-            NetworkCapabilities caps = connectivity.getNetworkCapabilities(n);
-            if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
-            int score = 10;
-            LinkProperties lp = connectivity.getLinkProperties(n);
-            if (lp != null) {
-                for (LinkAddress la : lp.getLinkAddresses()) {
-                    InetAddress a = la.getAddress();
-                    if (a != null && a.getHostAddress() != null
-                            && a.getHostAddress().startsWith("192.168.2.")) score = 100;
-                }
-                for (RouteInfo r : lp.getRoutes()) {
-                    InetAddress gw = r.getGateway();
-                    if (gw != null && "192.168.2.1".equals(gw.getHostAddress()))
-                        score = Math.max(score, 90);
-                }
-            }
+            int score = cameraNetworkScore(n);
             if (score > bestScore) { bestScore = score; best = n; }
         }
         return best;
+    }
+
+    /**
+     * How likely a network is the camera Wi-Fi: -1 not Wi-Fi, 10 Wi-Fi but
+     * unknown subnet, 90 gateway is the camera, 100 our address is on
+     * 192.168.2.x. Judged by subnet/gateway only, never by SSID name (the
+     * camera Wi-Fi follows the renamable device name).
+     */
+    private int cameraNetworkScore(Network n) {
+        if (n == null) return -1;
+        NetworkCapabilities caps = connectivity.getNetworkCapabilities(n);
+        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return -1;
+        int score = 10;
+        LinkProperties lp = connectivity.getLinkProperties(n);
+        if (lp != null) {
+            for (LinkAddress la : lp.getLinkAddresses()) {
+                InetAddress a = la.getAddress();
+                if (a != null && a.getHostAddress() != null
+                        && a.getHostAddress().startsWith("192.168.2.")) score = 100;
+            }
+            for (RouteInfo r : lp.getRoutes()) {
+                InetAddress gw = r.getGateway();
+                if (gw != null && "192.168.2.1".equals(gw.getHostAddress()))
+                    score = Math.max(score, 90);
+            }
+        }
+        return score;
+    }
+
+    private Datalink.SocketBinder socketBinderFor(final Network net) {
+        return new Datalink.SocketBinder() {
+            @Override public void bind(Socket socket) throws IOException { net.bindSocket(socket); }
+            @Override public void bind(DatagramSocket socket) throws IOException { net.bindSocket(socket); }
+        };
     }
 
     /** "当前 Wi-Fi：名称，本机 IP，网关" for one network; SSID may be unknown. */
@@ -649,7 +687,13 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         }
         @Override public void onSessionReady() {
             ui.post(() -> { if (wantConnected && !streaming)
-                showCenter("已连接相机，等待实时画面…", false); });
+                showCenter("已连接相机（端口 "
+                        + (datalink != null ? datalink.activePort() : 9004)
+                        + "），等待实时画面…", false); });
+        }
+        @Override public void onPortConnected(int port) {
+            prefs().edit().putInt("datalinkPort", port).apply();
+            android.util.Log.i("NanoWatch", "已保存数据端口 " + port);
         }
         @Override public void onSessionFailed(String reason) {
             ui.post(() -> onDatalinkFailed(reason));
@@ -667,23 +711,23 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         reconnectAttempts++;
         updateStatus(); updateButtons();
         if (reconnectAttempts <= 3) {
-            showCenter("连接中断：" + reason + "\n\n正在自动重连（第 " + reconnectAttempts + " 次）…", true);
+            showCenter("连接中断：" + reason + "\n\n正在自动重连（第 " + reconnectAttempts + " 次）…", true, true);
             ui.postDelayed(() -> { if (wantConnected) startDatalink(); }, 1500L * reconnectAttempts);
         } else if (!BuildVariant.MANUAL_WIFI && ssid != null) {
             showCenter("多次重连失败：" + reason
                     + "\n\n请确认相机开机、手机 DJI Mimo 已关闭。\n可手动连接 Wi-Fi 后继续：\n"
-                    + "名称：" + ssid + "\n密码：" + wifiPassword, true);
+                    + "名称：" + ssid + "\n密码：" + wifiPassword, true, true);
             reconnectAttempts = 0;
         } else {
             showCenter("连接失败：" + reason
                     + "\n\n" + wrongWifiHint()
-                    + "\n确认连上相机热点、手机 DJI Mimo 已关闭后，点「已连上，继续」", true);
+                    + "\n确认连上相机热点、手机 DJI Mimo 已关闭后，点「已连上，继续」", true, true);
             reconnectAttempts = 0;
         }
     }
 
     private void tickWatchdog() {
-        if (!wantConnected || datalink == null || !datalink.ready) return;
+        if (scanning || !wantConnected || datalink == null || !datalink.ready) return;
         long now = System.currentTimeMillis();
         long lastVideo = datalink.lastVideoAt;
         if (streaming && lastVideo > 0 && now - lastVideo > 2500
@@ -722,15 +766,126 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         }
     }
 
+    // ---------------------------------------------------------------- port scan
+
+    /**
+     * "扫描端口连接": try every port on the camera until one answers the
+     * datalink handshake. Only ever probes 192.168.2.1, and only after the
+     * watch is on the camera Wi-Fi subnet — otherwise it would scan the
+     * wrong network entirely.
+     */
+    private void startPortScan() {
+        if (scanning) return;
+        stopDatalink();
+        Network network = cameraNetworkScore(boundNetwork) >= 90
+                ? boundNetwork : findCameraNetwork();
+        if (network == null || cameraNetworkScore(network) < 90) {
+            setNetworkDiag(describeCurrentWifi());
+            showCenter("扫描前请先连上相机 Wi-Fi。\n\n" + wrongWifiHint()
+                    + "\n连上后回来点「扫描端口连接」。"
+                    + "\n（扫描只针对相机 192.168.2.1）", true, true);
+            return;
+        }
+        wantConnected = true;
+        streaming = false;
+        reconnectAttempts = 0;
+        scanNetwork = network;
+        boundNetwork = network;
+        boolean bound = connectivity.bindProcessToNetwork(network);
+        setNetworkDiag(describeNetwork(network) + "\n进程绑定：" + (bound ? "成功"
+                : "失败（将逐套接字绑定）"));
+        scanning = true;
+        updateStatus(); updateButtons();
+        showScanning("正在扫描相机端口…\n只扫描相机 192.168.2.1\n"
+                + "先试已知端口，再逐个试全部端口，\n找到能握手的就自动连接");
+        scanner = new PortScanner(socketBinderFor(network), scanListener);
+        scanThread = new Thread(scanner::run, "portscan");
+        scanThread.setDaemon(true);
+        scanThread.start();
+    }
+
+    private void showScanning(String message) {
+        centerText.setText(message);
+        centerPanel.setVisibility(View.VISIBLE);
+        wifiSettingsBtn.setVisibility(View.GONE);
+        manualContinueBtn.setVisibility(View.GONE);
+        scanBtn.setVisibility(View.GONE);
+        cancelScanBtn.setVisibility(View.VISIBLE);
+        bottomBar.setVisibility(View.GONE);
+        refreshDiag();
+    }
+
+    private void cancelPortScan() {
+        if (!scanning) return;
+        showScanning("正在取消扫描…");
+        stopPortScan();
+    }
+
+    private void stopPortScan() {
+        if (scanner != null) { scanner.stop(); scanner = null; }
+    }
+
+    private static String formatPorts(List<Integer> ports) {
+        if (ports.isEmpty()) return "无";
+        StringBuilder sb = new StringBuilder();
+        int shown = Math.min(ports.size(), 24);
+        for (int i = 0; i < shown; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(ports.get(i));
+        }
+        if (ports.size() > shown) sb.append(" …共 ").append(ports.size()).append(" 个");
+        return sb.toString();
+    }
+
+    private final PortScanner.Listener scanListener = new PortScanner.Listener() {
+        @Override public void onProgress(int stage, int scanned, int total,
+                                         List<Integer> candidates,
+                                         List<Integer> openTcpPorts) {
+            String stageName = stage == 1 ? "阶段一：已知端口"
+                    : stage == 2 ? "阶段二：UDP 全端口" : "阶段三：TCP 全端口";
+            String text = "正在扫描相机端口（只扫 192.168.2.1）\n"
+                    + stageName + "\n已扫 " + scanned + "/" + total
+                    + "\n候选端口：" + formatPorts(candidates)
+                    + (stage == 3 ? "\n开放 TCP 端口：" + formatPorts(openTcpPorts) : "");
+            ui.post(() -> { if (scanning) showScanning(text); });
+        }
+        @Override public void onFound(int port) {
+            ui.post(() -> {
+                scanning = false;
+                scanner = null;
+                prefs().edit().putInt("datalinkPort", port).apply();
+                toast("找到相机数据端口 " + port);
+                showCenter("找到能握手的端口：" + port
+                        + "\n已保存，下次连接优先用这个端口。\n正在打开实时画面…", false);
+                updateStatus(); updateButtons();
+                startDatalink(scanNetwork);
+            });
+        }
+        @Override public void onFinished(boolean cancelled, List<Integer> candidates,
+                                         List<Integer> openTcpPorts, String message) {
+            ui.post(() -> {
+                scanning = false;
+                scanner = null;
+                showCenter(message
+                        + "\n\n候选端口（有回应）：" + formatPorts(candidates)
+                        + "\n开放 TCP 端口：" + formatPorts(openTcpPorts),
+                        true, true);
+                updateStatus(); updateButtons();
+            });
+        }
+        @Override public void onLog(String msg) { android.util.Log.i("NanoWatch", msg); }
+    };
+
     private void disconnectAll(String message) {
         wantConnected = false;
         streaming = false;
+        stopPortScan();
         stopDatalink();
         if (ble != null) { ble.close(); ble = null; }
         releaseWifiCallback();
         batteryPercent = -1; recordState = 0;
         networkDiag = ""; datalinkDiag = "";
-        showCenter(message + "\n\n点「连接相机」可重新连接", false);
+        showCenter(message + "\n\n点「连接相机」可重新连接", false, true);
         updateStatus(); updateButtons();
     }
 
@@ -781,6 +936,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     @Override protected void onDestroy() {
         ui.removeCallbacks(watchdog);
         wantConnected = false;
+        stopPortScan();
         stopDatalink();
         if (ble != null) ble.close();
         releaseWifiCallback();

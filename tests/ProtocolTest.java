@@ -1,10 +1,14 @@
 import com.sam11112222.nanowatch.DatalinkProtocol;
 import com.sam11112222.nanowatch.Duml;
 import com.sam11112222.nanowatch.Nal;
+import com.sam11112222.nanowatch.PortScanner;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.net.InetAddress;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /** Desktop JVM tests for the pure protocol layer. Run via ./run-tests.sh */
 public final class ProtocolTest {
@@ -149,6 +153,75 @@ public final class ProtocolTest {
         byte[] p3 = picturePacket(pFrame);
         asm.add(0x138, 5, p3, 0, p3.length);
         check(delivered.size() == 3, "stream recovers after lost packet");
+
+        // Port scan planning: known ports first, 9004 before 10004.
+        check(PortScanner.KNOWN_UDP_PORTS[0] == 9004
+                && PortScanner.KNOWN_UDP_PORTS[1] == 10004, "known ports start 9004, 10004");
+        Set<Integer> known = new HashSet<>();
+        for (int p : PortScanner.KNOWN_UDP_PORTS) known.add(p);
+        check(known.size() == PortScanner.KNOWN_UDP_PORTS.length
+                && known.contains(7001) && known.contains(554)
+                && known.contains(8554) && known.contains(1935)
+                && known.contains(8080), "known ports unique and cover DJI/video ports");
+
+        // Session port order: saved -> 9004 -> 10004, de-duplicated.
+        check(Arrays.equals(PortScanner.datalinkPortOrder(0), new int[]{9004, 10004}),
+                "port order without saved port");
+        check(Arrays.equals(PortScanner.datalinkPortOrder(12345),
+                new int[]{12345, 9004, 10004}), "port order saved first");
+        check(Arrays.equals(PortScanner.datalinkPortOrder(10004), new int[]{10004, 9004}),
+                "port order saved 10004 de-duplicated");
+        check(Arrays.equals(PortScanner.datalinkPortOrder(9004), new int[]{9004, 10004}),
+                "port order saved 9004 de-duplicated");
+        check(Arrays.equals(PortScanner.datalinkPortOrder(70000), new int[]{9004, 10004}),
+                "port order ignores invalid saved port");
+
+        // Full-scan batches cover 1..65535 exactly once, in order.
+        check(PortScanner.TOTAL_PORTS == 65535, "full scan covers 65535 ports");
+        int covered = 0;
+        int expectStart = 1;
+        boolean batchesOk = true;
+        for (int b = 0; b < PortScanner.batchCount(); b++) {
+            int[] range = PortScanner.batchRange(b);
+            if (range[0] != expectStart || range[1] < range[0]
+                    || range[1] - range[0] + 1 > PortScanner.BATCH_SIZE) batchesOk = false;
+            covered += range[1] - range[0] + 1;
+            expectStart = range[1] + 1;
+        }
+        check(batchesOk && covered == 65535 && expectStart == 65536,
+                "scan batches cover every port exactly once");
+        int pps = PortScanner.scanRatePps();
+        check(pps >= 300 && pps <= 1000, "scan rate limited to " + pps + " pps");
+
+        // Candidate / handshake-reply judgement.
+        byte[] hsReply = DatalinkProtocol.linkPacket(
+                DatalinkProtocol.PKT_HANDSHAKE, 0x1234, 0x100, new byte[40]);
+        check(PortScanner.isHandshakeReply(hsReply, hsReply.length),
+                "handshake-type reply recognised");
+        byte[] ackReply = DatalinkProtocol.linkPacket(
+                DatalinkProtocol.PKT_ACK, 0x1234, 0x100, new byte[26]);
+        check(!PortScanner.isHandshakeReply(ackReply, ackReply.length),
+                "non-handshake reply not counted as handshake");
+        check(!PortScanner.isHandshakeReply(hsReply, 4), "short packet not a handshake reply");
+        try {
+            InetAddress camera = InetAddress.getByName("192.168.2.1");
+            check(PortScanner.isCandidateReply(camera, camera),
+                    "reply from camera is a candidate");
+            check(!PortScanner.isCandidateReply(
+                    InetAddress.getByName("192.168.2.99"), camera),
+                    "reply from other host is not a candidate");
+            check(!PortScanner.isCandidateReply(null, camera),
+                    "missing source is not a candidate");
+        } catch (Exception e) {
+            throw new AssertionError("address parsing failed: " + e);
+        }
+
+        // TCP poke candidates: skip 7001 (already poked) and known services.
+        check(PortScanner.isPokeCandidate(9004) && PortScanner.isPokeCandidate(12345),
+                "unknown open TCP ports are poke candidates");
+        check(!PortScanner.isPokeCandidate(7001) && !PortScanner.isPokeCandidate(80)
+                && !PortScanner.isPokeCandidate(554) && !PortScanner.isPokeCandidate(0),
+                "7001/known services/invalid are not poke candidates");
 
         System.out.println("ALL " + checks + " CHECKS PASSED");
     }

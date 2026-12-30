@@ -28,6 +28,8 @@ public final class Datalink {
         void onLog(String msg);
         /** Small-print diagnostics for the watch screen (bind/poke/port/packets). */
         default void onDiagnostics(String diag) {}
+        /** Handshake succeeded on this port; the app saves it for next time. */
+        default void onPortConnected(int port) {}
     }
 
     /**
@@ -53,6 +55,8 @@ public final class Datalink {
     private final Listener listener;
     private final String hostName;
     private SocketBinder socketBinder;
+    /** Port found by an earlier port scan; tried before 9004/10004. */
+    private int preferredPort = 0;
     private volatile int activePort = DATALINK_PORT;
     public volatile int packetsReceived = 0;
     private volatile String pokeResult = "唤醒包未发送";
@@ -87,6 +91,9 @@ public final class Datalink {
     /** Bind every socket of this session to the camera Wi-Fi network. */
     public void setSocketBinder(SocketBinder binder) { this.socketBinder = binder; }
 
+    /** Saved datalink port from a previous scan (0 = none, use 9004/10004). */
+    public void setPreferredPort(int port) { this.preferredPort = port; }
+
     public int activePort() { return activePort; }
 
     private void emitDiagnostics() {
@@ -101,9 +108,15 @@ public final class Datalink {
     public static void poke(String hostName) throws IOException { poke(hostName, null); }
 
     public static void poke(String hostName, SocketBinder binder) throws IOException {
+        poke(hostName, POKE_PORT, binder);
+    }
+
+    /** Poke a specific TCP port (port scan tries plausible open ports). */
+    public static void poke(String hostName, int tcpPort, SocketBinder binder)
+            throws IOException {
         try (Socket tcp = new Socket()) {
             if (binder != null) binder.bind(tcp);
-            tcp.connect(new InetSocketAddress(hostName, POKE_PORT), 1500);
+            tcp.connect(new InetSocketAddress(hostName, tcpPort), 1500);
             tcp.getOutputStream().write(Duml.pairingMessage().encode());
             tcp.getOutputStream().flush();
             Thread.sleep(400);
@@ -145,21 +158,28 @@ public final class Datalink {
             try { sock.setReceiveBufferSize(2 << 20); } catch (Exception ignored) {}
             sock.setSoTimeout(250);
             emitDiagnostics();
-            if (!handshake(DATALINK_PORT, 20)) {
-                // Some rebadged models use 10004 with no poke; try it once so the
-                // diagnostics can say which port (if any) the camera answered on.
-                listener.onLog("9004 握手无回应，尝试备用端口 10004");
-                activePort = ALT_DATALINK_PORT;
-                emitDiagnostics();
-                if (!handshake(ALT_DATALINK_PORT, 12)) {
-                    activePort = DATALINK_PORT;
-                    emitDiagnostics();
-                    throw new IOException("相机没有回应 UDP 握手（9004，备用 10004 也无回应，已收包 "
-                            + packetsReceived + "）。" + pokeResult
-                            + "。请看下方诊断：确认当前连的是相机 Wi-Fi（192.168.2.x 网段），"
-                            + "且手机 DJI Mimo 已关闭");
-                }
+            // Saved scan port first, then 9004, then the alternate 10004
+            // some rebadged models use (no poke needed there).
+            int[] portOrder = PortScanner.datalinkPortOrder(preferredPort);
+            boolean connected = false;
+            StringBuilder tried = new StringBuilder();
+            for (int i = 0; i < portOrder.length && !stopped; i++) {
+                int port = portOrder[i];
+                if (i > 0) listener.onLog(portOrder[i - 1] + " 握手无回应，尝试端口 " + port);
+                if (tried.length() > 0) tried.append("、");
+                tried.append(port);
+                if (handshake(port, i == 0 ? 20 : 12)) { connected = true; break; }
             }
+            if (!connected) {
+                activePort = portOrder[0];
+                emitDiagnostics();
+                throw new IOException("相机没有回应 UDP 握手（已试端口 " + tried
+                        + "，已收包 " + packetsReceived + "）。" + pokeResult
+                        + "。请看下方诊断：确认当前连的是相机 Wi-Fi（192.168.2.x 网段），"
+                        + "且手机 DJI Mimo 已关闭；也可以点「扫描端口连接」"
+                        + "把每一个端口都试一遍");
+            }
+            listener.onPortConnected(activePort);
             startLiveView();
             ready = true;
             listener.onSessionReady();
