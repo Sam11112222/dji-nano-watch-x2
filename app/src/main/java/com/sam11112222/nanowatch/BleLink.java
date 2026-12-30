@@ -27,7 +27,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * BLE side: scan for Osmo Nano (manufacturer id 0x08AA, model 0x19, or name OsmoNano-*),
  * GATT fff4/fff5, MTU 500, arm with 01 00 on fff4, session wake, pair (approve "OSMO"
  * on the camera / Vision Dock first time), wake camera, read Wi-Fi SSID/password,
- * ask the camera to bring its AP up, keepalive every second while connected.
+ * keepalive every second while connected. The session wake (00/2B) + wake (53/10)
+ * bring the camera AP up; 07/47 ConnectToWiFi is deliberately NOT sent — it is not
+ * part of DJI Mimo's flow and the osmosis project found it correlated with the
+ * camera dropping the link, so it stays a last-resort fallback we do not need here
+ * because credentials are read over BLE first.
  */
 @SuppressLint("MissingPermission") // permissions are requested by the Activity before use
 public final class BleLink {
@@ -253,14 +257,10 @@ public final class BleLink {
     private void deliverCredentials() {
         if (credentialsSent) return;
         credentialsSent = true;
-        // Ask the camera to bring its own AP up (send it its own credentials).
-        byte[] a = Duml.packString(ssid), b = Duml.packString(password);
-        byte[] p = new byte[a.length + b.length];
-        System.arraycopy(a, 0, p, 0, a.length);
-        System.arraycopy(b, 0, p, a.length, b.length);
-        send(new Duml.Message(Duml.ADDR_APP, Duml.ADDR_WIFI, 0x8047,
-                Duml.FLAG_REQUEST, 0x07, 0x47, p));
-        listener.onLog("已取得 Wi-Fi：" + ssid);
+        // No 07/47 ConnectToWiFi here: not in Mimo's flow and linked to link drops
+        // (see class comment). Session wake + 53/10 already woke the camera/AP;
+        // just give the AP a moment before the Activity joins it.
+        listener.onLog("已取得 Wi-Fi：" + ssid + "（不发送 07/47）");
         handler.postDelayed(() ->
                 listener.onCredentials(deviceName, deviceAddress, ssid, password), 600);
     }

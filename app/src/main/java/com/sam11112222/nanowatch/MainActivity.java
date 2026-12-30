@@ -10,9 +10,14 @@ import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.SurfaceTexture;
 import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.RouteInfo;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
 import android.net.wifi.WifiNetworkSpecifier;
 import android.os.Build;
 import android.os.Bundle;
@@ -33,6 +38,10 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.IOException;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.Socket;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -46,7 +55,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private TextureView texture;
-    private TextView statusBar, centerText;
+    private TextView statusBar, centerText, diagText;
+    private ScrollView centerScroll;
     private LinearLayout centerPanel, bottomBar;
     private Button primaryBtn, recordBtn, wifiSettingsBtn, manualContinueBtn;
     private VideoDecoder decoder;
@@ -57,6 +67,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private ConnectivityManager connectivity;
     private ConnectivityManager.NetworkCallback wifiCallback;
     private Network boundNetwork;
+    /** Latest network diagnostics (Wi-Fi name/IP/gateway/bind result), shown small-print. */
+    private volatile String networkDiag = "";
+    private volatile String datalinkDiag = "";
 
     private volatile boolean wantConnected = false;
     private volatile boolean streaming = false;
@@ -116,14 +129,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
 
     private Button button(String label) {
         Button b = new Button(this);
-        b.setText(label); b.setTextSize(15);
+        b.setText(label); b.setTextSize(14);
         b.setTextColor(Color.WHITE);
         b.setBackgroundColor(0xCC1F6FEB);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.setMargins(6, 4, 6, 4);
         b.setLayoutParams(lp);
-        b.setPadding(22, 10, 22, 10);
+        b.setPadding(16, 8, 16, 8);
         return b;
     }
 
@@ -147,27 +160,37 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
 
         centerPanel = new LinearLayout(this);
         centerPanel.setOrientation(LinearLayout.VERTICAL);
-        centerPanel.setGravity(Gravity.CENTER);
-        centerPanel.setPadding(48, 30, 48, 30);
-        centerText = text("", 16, Color.WHITE);
-        centerText.setLineSpacing(4, 1.1f);
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(centerText);
-        centerPanel.addView(scroll, new LinearLayout.LayoutParams(
+        centerPanel.setGravity(Gravity.CENTER_HORIZONTAL);
+        centerPanel.setPadding(8, 4, 8, 4);
+        centerText = text("", 15, Color.WHITE);
+        centerText.setLineSpacing(3, 1.08f);
+        centerScroll = new ScrollView(this);
+        centerScroll.setFillViewport(true);
+        centerScroll.addView(centerText, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+        centerPanel.addView(centerScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        diagText = text("", 11, 0xFF9ECBFF);
+        diagText.setLineSpacing(2, 1.05f);
+        diagText.setVisibility(View.GONE);
+        centerPanel.addView(diagText, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         wifiSettingsBtn = button("打开 Wi-Fi 设置");
         wifiSettingsBtn.setVisibility(View.GONE);
         wifiSettingsBtn.setOnClickListener(v -> openWifiSettings());
         centerPanel.addView(wifiSettingsBtn);
-        manualContinueBtn = button("已连上相机 Wi-Fi，继续");
+        manualContinueBtn = button("已连上，继续");
         manualContinueBtn.setVisibility(View.GONE);
-        manualContinueBtn.setOnClickListener(v -> {
-            hideCenter();
-            startDatalink();
-        });
+        manualContinueBtn.setOnClickListener(v -> startDatalink());
         centerPanel.addView(manualContinueBtn);
-        root.addView(centerPanel, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        // Keep the panel inside the round screen's safe area and clear of the
+        // bottom bar: side margins ~12% of a 466px screen, top below the status
+        // bar, bottom reserved for the bottom buttons so nothing overlaps.
+        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+        cp.leftMargin = 58; cp.rightMargin = 58;
+        cp.topMargin = 66; cp.bottomMargin = 104;
+        root.addView(centerPanel, cp);
 
         bottomBar = new LinearLayout(this);
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
@@ -185,7 +208,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         bp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        bp.bottomMargin = 30;
+        bp.bottomMargin = 20;
         root.addView(bottomBar, bp);
 
         GestureDetector gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
@@ -245,18 +268,46 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         centerPanel.setVisibility(View.VISIBLE);
         wifiSettingsBtn.setVisibility(showWifiButtons ? View.VISIBLE : View.GONE);
         manualContinueBtn.setVisibility(showWifiButtons ? View.VISIBLE : View.GONE);
+        // The centre Wi-Fi buttons and the bottom bar would overlap on the
+        // round screen; show only one set at a time.
+        bottomBar.setVisibility(showWifiButtons || !controlsVisible ? View.GONE : View.VISIBLE);
+        refreshDiag();
+        centerScroll.post(() -> centerScroll.scrollTo(0, 0));
     }
 
-    private void hideCenter() { centerPanel.setVisibility(View.GONE); }
+    private void hideCenter() {
+        centerPanel.setVisibility(View.GONE);
+        bottomBar.setVisibility(controlsVisible ? View.VISIBLE : View.GONE);
+    }
+
+    private void refreshDiag() {
+        StringBuilder sb = new StringBuilder();
+        if (!networkDiag.isEmpty()) sb.append(networkDiag);
+        if (!datalinkDiag.isEmpty()) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(datalinkDiag);
+        }
+        diagText.setText(sb.toString());
+        diagText.setVisibility(sb.length() > 0 ? View.VISIBLE : View.GONE);
+    }
+
+    private void setNetworkDiag(String diag) {
+        networkDiag = diag;
+        android.util.Log.i("NanoWatch", diag.replace('\n', ' '));
+        ui.post(this::refreshDiag);
+    }
 
     private void showIdle() {
         SharedPreferences prefs = prefs();
         String saved = prefs.getString("cameraName", null);
+        if (ssid == null) ssid = prefs.getString("ssid", null);
+        if (wifiPassword == null) wifiPassword = prefs.getString("wifiPassword", null);
         if (BuildVariant.MANUAL_WIFI) {
             showCenter("Nano 取景器（手动 Wi-Fi 版）\n\n"
                     + "1. 先让相机开机，并关闭手机 DJI Mimo\n"
                     + "2. 在手表 Wi-Fi 设置里连接相机热点\n"
-                    + "   （名称形如 OsmoNano-XXXX，密码在相机\n"
+                    + "   （名称以相机无线信息为准，改过设备名\n"
+                    + "    就不是 OsmoNano 开头；密码在相机\n"
                     + "    设置/说明书中，或先用直连版获取）\n"
                     + "3. 回到这里点「连接相机」", true);
         } else if (saved != null) {
@@ -364,11 +415,15 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         wifiCallback = new ConnectivityManager.NetworkCallback() {
             @Override public void onAvailable(Network network) {
                 boundNetwork = network;
-                connectivity.bindProcessToNetwork(network);
+                boolean bound = connectivity.bindProcessToNetwork(network);
+                String info = describeNetwork(network);
+                setNetworkDiag(info + "\n进程绑定相机 Wi-Fi：" + (bound ? "成功"
+                        : "失败（系统拒绝，常见原因：VPN/防火墙类应用不允许绕过；"
+                        + "将改用逐套接字绑定继续尝试）"));
                 ui.post(() -> {
                     if (!wantConnected) return;
                     showCenter("Wi-Fi 已连接，正在打开实时画面…", false);
-                    startDatalink();
+                    startDatalink(network);
                 });
             }
             @Override public void onUnavailable() {
@@ -416,12 +471,157 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         }
     }
 
-    private void startDatalink() {
+    private void startDatalink() { startDatalink(null); }
+
+    /**
+     * Start the UDP session bound to the camera Wi-Fi network. Without this the
+     * watch sends via its default network (often the phone over Bluetooth) and
+     * packets never reach 192.168.2.1 — the exact failure seen on the real
+     * watch, where WLAN was still on the home Wi-Fi. {@code preferred} is the
+     * WifiNetworkSpecifier network from the V1 flow; otherwise we enumerate all
+     * networks and pick the Wi-Fi one on the camera subnet (192.168.2.x).
+     */
+    private void startDatalink(Network preferred) {
+        Network network = preferred != null ? preferred : findCameraNetwork();
+        if (network == null) {
+            String current = describeCurrentWifi();
+            setNetworkDiag(current);
+            showCenter("没检测到相机 Wi-Fi 网络。\n\n" + wrongWifiHint()
+                    + "\n请先在 Wi-Fi 设置里连接相机热点"
+                    + (ssid != null ? "「" + ssid + "」" : "（名称见相机无线信息）")
+                    + "，再回来点「已连上，继续」", true);
+            return;
+        }
+        boolean bound = connectivity.bindProcessToNetwork(network);
+        boundNetwork = network;
+        String info = describeNetwork(network);
+        boolean onCameraSubnet = info.contains("192.168.2.");
+        setNetworkDiag(info + "\n进程绑定：" + (bound ? "成功"
+                : "失败（将逐套接字绑定）")
+                + (onCameraSubnet ? "" : "\n⚠ 不在相机网段 192.168.2.x"));
+        if (!onCameraSubnet) {
+            showCenter(wrongWifiHint() + "\n\n仍将尝试连接，但多半收不到画面。\n"
+                    + "请连接相机热点"
+                    + (ssid != null ? "「" + ssid + "」" : "（名称见相机无线信息）")
+                    + " 后点「已连上，继续」", true);
+            // Fall through and try anyway: the user may know better, and the
+            // diagnostics will show exactly what happened.
+        } else {
+            showCenter("正在连接相机（192.168.2.1）…", false);
+        }
         stopDatalink();
         datalink = new Datalink(datalinkListener);
+        final Network net = network;
+        datalink.setSocketBinder(new Datalink.SocketBinder() {
+            @Override public void bind(Socket socket) throws IOException { net.bindSocket(socket); }
+            @Override public void bind(DatagramSocket socket) throws IOException { net.bindSocket(socket); }
+        });
         datalinkThread = new Thread(datalink::run, "datalink");
         datalinkThread.setDaemon(true);
         datalinkThread.start();
+    }
+
+    /** Best Wi-Fi network for reaching the camera, or null if there is none. */
+    private Network findCameraNetwork() {
+        Network best = null;
+        int bestScore = -1;
+        for (Network n : connectivity.getAllNetworks()) {
+            NetworkCapabilities caps = connectivity.getNetworkCapabilities(n);
+            if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
+            int score = 10;
+            LinkProperties lp = connectivity.getLinkProperties(n);
+            if (lp != null) {
+                for (LinkAddress la : lp.getLinkAddresses()) {
+                    InetAddress a = la.getAddress();
+                    if (a != null && a.getHostAddress() != null
+                            && a.getHostAddress().startsWith("192.168.2.")) score = 100;
+                }
+                for (RouteInfo r : lp.getRoutes()) {
+                    InetAddress gw = r.getGateway();
+                    if (gw != null && "192.168.2.1".equals(gw.getHostAddress()))
+                        score = Math.max(score, 90);
+                }
+            }
+            if (score > bestScore) { bestScore = score; best = n; }
+        }
+        return best;
+    }
+
+    /** "当前 Wi-Fi：名称，本机 IP，网关" for one network; SSID may be unknown. */
+    private String describeNetwork(Network network) {
+        StringBuilder sb = new StringBuilder();
+        String name = wifiSsid(network);
+        sb.append("当前 Wi-Fi：").append(name != null ? name : "（名称未知）");
+        LinkProperties lp = connectivity.getLinkProperties(network);
+        String ip = null, gateway = null;
+        if (lp != null) {
+            for (LinkAddress la : lp.getLinkAddresses()) {
+                InetAddress a = la.getAddress();
+                if (a != null && a.getHostAddress() != null && a.getHostAddress().contains(".")) {
+                    ip = a.getHostAddress();
+                    if (ip.startsWith("192.168.2.")) break;
+                }
+            }
+            for (RouteInfo r : lp.getRoutes()) {
+                InetAddress gw = r.getGateway();
+                if (gw != null && gw.getHostAddress() != null && gw.getHostAddress().contains(".")) {
+                    gateway = gw.getHostAddress();
+                    if ("192.168.2.1".equals(gateway)) break;
+                }
+            }
+        }
+        sb.append("，IP ").append(ip != null ? ip : "未知");
+        sb.append("，网关 ").append(gateway != null ? gateway : "未知");
+        if (ssid != null) sb.append("\n相机 Wi-Fi 应为：").append(ssid);
+        return sb.toString();
+    }
+
+    private String describeCurrentWifi() {
+        Network n = findCameraNetwork();
+        if (n != null) return describeNetwork(n);
+        String name = wifiSsid(null);
+        return "当前 Wi-Fi：" + (name != null ? name : "（未连接/名称未知）")
+                + (ssid != null ? "\n相机 Wi-Fi 应为：" + ssid : "");
+    }
+
+    /** Explicit "you are on the wrong Wi-Fi" hint when not on 192.168.2.x. */
+    private String wrongWifiHint() {
+        String name = wifiSsid(null);
+        String shown = name != null ? "「" + name + "」" : "";
+        // Judged by subnet/gateway/saved SSID only — the camera's Wi-Fi name
+        // follows the (renamable) device name, so never judge by name prefix.
+        return "当前网络不在相机网段 192.168.2.x，连的可能不是相机 Wi-Fi" + shown
+                + "。请连接相机 Wi-Fi"
+                + (ssid != null ? "「" + ssid + "」" : "（名称见相机无线信息，改过设备名就不是 OsmoNano 开头）")
+                + "。";
+    }
+
+    private String wifiSsid(Network network) {
+        try {
+            if (network != null && Build.VERSION.SDK_INT >= 31) {
+                NetworkCapabilities caps = connectivity.getNetworkCapabilities(network);
+                if (caps != null && caps.getTransportInfo() instanceof WifiInfo) {
+                    String s = cleanSsid(((WifiInfo) caps.getTransportInfo()).getSSID());
+                    if (s != null) return s;
+                }
+            }
+            WifiManager wm = (WifiManager) getApplicationContext()
+                    .getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                WifiInfo info = wm.getConnectionInfo();
+                if (info != null) return cleanSsid(info.getSSID());
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static String cleanSsid(String s) {
+        if (s == null) return null;
+        s = s.trim();
+        if (s.startsWith("\"") && s.endsWith("\"") && s.length() > 1)
+            s = s.substring(1, s.length() - 1);
+        if (s.isEmpty() || "<unknown ssid>".equalsIgnoreCase(s)) return null;
+        return s;
     }
 
     private void stopDatalink() {
@@ -455,6 +655,10 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             ui.post(() -> onDatalinkFailed(reason));
         }
         @Override public void onLog(String msg) { android.util.Log.i("NanoWatch", msg); }
+        @Override public void onDiagnostics(String diag) {
+            datalinkDiag = diag;
+            ui.post(() -> refreshDiag());
+        }
     };
 
     private void onDatalinkFailed(String reason) {
@@ -472,7 +676,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             reconnectAttempts = 0;
         } else {
             showCenter("连接失败：" + reason
-                    + "\n\n请确认已在 Wi-Fi 设置里连上相机热点\n（名称形如 OsmoNano-XXXX），\n且手机 DJI Mimo 已关闭，然后点继续", true);
+                    + "\n\n" + wrongWifiHint()
+                    + "\n确认连上相机热点、手机 DJI Mimo 已关闭后，点「已连上，继续」", true);
             reconnectAttempts = 0;
         }
     }
@@ -524,6 +729,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         if (ble != null) { ble.close(); ble = null; }
         releaseWifiCallback();
         batteryPercent = -1; recordState = 0;
+        networkDiag = ""; datalinkDiag = "";
         showCenter(message + "\n\n点「连接相机」可重新连接", false);
         updateStatus(); updateButtons();
     }

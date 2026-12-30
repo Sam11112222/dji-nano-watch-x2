@@ -26,14 +26,37 @@ public final class Datalink {
         void onSessionReady();
         void onSessionFailed(String reason);
         void onLog(String msg);
+        /** Small-print diagnostics for the watch screen (bind/poke/port/packets). */
+        default void onDiagnostics(String diag) {}
+    }
+
+    /**
+     * Binds sockets to the camera Wi-Fi network. Implemented by the Activity with
+     * android.net.Network.bindSocket, which is more reliable than process binding
+     * alone (bindProcessToNetwork can silently return false, e.g. under a VPN)
+     * and throws with a concrete error. Kept as an interface so this class stays
+     * pure Java and unit-testable on a desktop JVM.
+     */
+    public interface SocketBinder {
+        void bind(Socket socket) throws IOException;
+        void bind(DatagramSocket socket) throws IOException;
     }
 
     public static final String CAMERA_HOST = "192.168.2.1";
     private static final int POKE_PORT = 7001;
     private static final int DATALINK_PORT = 9004;
+    /** Alternate datalink port of some rebadged models (no TCP poke). */
+    private static final int ALT_DATALINK_PORT = 10004;
+    private static final String[] STATUS_TOPICS = {
+            "cam_expo_param", "cam_image_effect", "cam_lapse_param", "cam_lens_state"};
 
     private final Listener listener;
     private final String hostName;
+    private SocketBinder socketBinder;
+    private volatile int activePort = DATALINK_PORT;
+    public volatile int packetsReceived = 0;
+    private volatile String pokeResult = "唤醒包未发送";
+    private volatile String socketBindResult = "套接字未绑定（无网络对象）";
     private final int session = 0x1000 + new Random().nextInt(0xE000);
     private final int baseSeq = (0x1000 + new Random().nextInt(0xE000)) & 0xFFF8;
 
@@ -61,10 +84,25 @@ public final class Datalink {
         cursors[1] = baseSeq; cursors[2] = baseSeq;
     }
 
+    /** Bind every socket of this session to the camera Wi-Fi network. */
+    public void setSocketBinder(SocketBinder binder) { this.socketBinder = binder; }
+
+    public int activePort() { return activePort; }
+
+    private void emitDiagnostics() {
+        String diag = "诊断：端口 " + activePort + "，已收包 " + packetsReceived
+                + "\n" + pokeResult + "\n" + socketBindResult;
+        listener.onDiagnostics(diag);
+        listener.onLog(diag.replace('\n', ' '));
+    }
+
     public static void poke() throws IOException { poke(CAMERA_HOST); }
 
-    public static void poke(String hostName) throws IOException {
+    public static void poke(String hostName) throws IOException { poke(hostName, null); }
+
+    public static void poke(String hostName, SocketBinder binder) throws IOException {
         try (Socket tcp = new Socket()) {
+            if (binder != null) binder.bind(tcp);
             tcp.connect(new InetSocketAddress(hostName, POKE_PORT), 1500);
             tcp.getOutputStream().write(Duml.pairingMessage().encode());
             tcp.getOutputStream().flush();
@@ -86,16 +124,42 @@ public final class Datalink {
     public void run() {
         try {
             try {
-                poke(hostName);
+                poke(hostName, socketBinder);
+                pokeResult = "唤醒包 TCP 7001：成功";
                 listener.onLog("已发送唤醒包（TCP 7001）");
             } catch (IOException e) {
+                pokeResult = "唤醒包 TCP 7001：失败 " + e.getMessage();
                 listener.onLog("唤醒包发送失败，继续尝试 UDP：" + e.getMessage());
             }
             host = InetAddress.getByName(hostName);
             sock = new DatagramSocket();
+            if (socketBinder != null) {
+                try {
+                    socketBinder.bind(sock);
+                    socketBindResult = "套接字绑定相机 Wi-Fi：成功";
+                } catch (IOException e) {
+                    socketBindResult = "套接字绑定相机 Wi-Fi：失败 " + e.getMessage();
+                    listener.onLog(socketBindResult);
+                }
+            }
             try { sock.setReceiveBufferSize(2 << 20); } catch (Exception ignored) {}
             sock.setSoTimeout(250);
-            handshake();
+            emitDiagnostics();
+            if (!handshake(DATALINK_PORT, 20)) {
+                // Some rebadged models use 10004 with no poke; try it once so the
+                // diagnostics can say which port (if any) the camera answered on.
+                listener.onLog("9004 握手无回应，尝试备用端口 10004");
+                activePort = ALT_DATALINK_PORT;
+                emitDiagnostics();
+                if (!handshake(ALT_DATALINK_PORT, 12)) {
+                    activePort = DATALINK_PORT;
+                    emitDiagnostics();
+                    throw new IOException("相机没有回应 UDP 握手（9004，备用 10004 也无回应，已收包 "
+                            + packetsReceived + "）。" + pokeResult
+                            + "。请看下方诊断：确认当前连的是相机 Wi-Fi（192.168.2.x 网段），"
+                            + "且手机 DJI Mimo 已关闭");
+                }
+            }
             startLiveView();
             ready = true;
             listener.onSessionReady();
@@ -112,28 +176,39 @@ public final class Datalink {
         }
     }
 
-    private void handshake() throws IOException {
+    /** @return true when the camera answered the handshake on {@code port}. */
+    private boolean handshake(int port, int attempts) {
+        activePort = port;
         byte[] body = DatalinkProtocol.handshakeBody(baseSeq);
         byte[] buf = new byte[65535];
-        for (int attempt = 0; attempt < 30 && !stopped; attempt++) {
+        for (int attempt = 0; attempt < attempts && !stopped; attempt++) {
             sendLink(DatalinkProtocol.PKT_HANDSHAKE, body);
             long deadline = System.currentTimeMillis() + 350;
             while (System.currentTimeMillis() < deadline && !stopped) {
                 DatagramPacket p = new DatagramPacket(buf, buf.length);
                 try { sock.receive(p); } catch (IOException timeout) { break; }
+                packetsReceived++;
                 lastPacketAt = System.currentTimeMillis();
                 if (p.getLength() >= 8 && (buf[6] & 0xFF) == DatalinkProtocol.PKT_HANDSHAKE) {
                     linkSeq = dataSeq = (baseSeq + DatalinkProtocol.SEQ_STEP) & 0xFFFF;
-                    listener.onLog("UDP 握手成功");
-                    return;
+                    listener.onLog("UDP 握手成功（端口 " + port + "）");
+                    emitDiagnostics();
+                    return true;
                 }
             }
         }
-        throw new IOException("相机没有回应 UDP 握手（9004）。请确认已连上相机 Wi-Fi，且手机 DJI Mimo 已关闭");
+        emitDiagnostics();
+        return false;
     }
 
     private void startLiveView() {
         send(0x00, 0x81, Duml.registerPayload(), Duml.ADDR_CAMERA, Duml.FLAG_REQUEST);
+        // Named status topics (same set osmo-client subscribes to on the Nano);
+        // camera replies 00 subscribed / 01 no such topic, pushes arrive as 00/99.
+        for (int i = 0; i < STATUS_TOPICS.length; i++) {
+            send(0x00, 0x99, Duml.topicSubscription(STATUS_TOPICS[i], 0x6A00 + i),
+                    Duml.ADDR_TOPICS, Duml.FLAG_REQUEST);
+        }
         byte[] source = new byte[11]; source[10] = 0x03;
         send(0x02, 0x09, source, Duml.ADDR_CAMERA, Duml.FLAG_REQUEST);
         requestKeyframe();
@@ -165,7 +240,7 @@ public final class Datalink {
     private synchronized void sendLink(int kind, byte[] body) {
         if (sock == null || sock.isClosed()) return;
         byte[] packet = DatalinkProtocol.linkPacket(kind, session, linkSeq, body);
-        try { sock.send(new DatagramPacket(packet, packet.length, host, DATALINK_PORT)); }
+        try { sock.send(new DatagramPacket(packet, packet.length, host, activePort)); }
         catch (IOException ignored) {}
         linkSeq = (linkSeq + DatalinkProtocol.SEQ_STEP) & 0xFFFF;
     }
@@ -179,7 +254,7 @@ public final class Datalink {
         System.arraycopy(routing, 0, body, 0, routing.length);
         System.arraycopy(frame, 0, body, routing.length, frame.length);
         byte[] packet = DatalinkProtocol.linkPacket(DatalinkProtocol.PKT_DATA, session, seq, body);
-        try { sock.send(new DatagramPacket(packet, packet.length, host, DATALINK_PORT)); }
+        try { sock.send(new DatagramPacket(packet, packet.length, host, activePort)); }
         catch (IOException ignored) {}
         unacked.add(new Object[]{seq, packet, System.currentTimeMillis()});
         while (unacked.size() > 256) unacked.remove(0);
@@ -204,7 +279,7 @@ public final class Datalink {
         if (resent > 0 && now - lastAckAt > 5000) return;
         for (Object[] e : unacked) {
             byte[] packet = (byte[]) e[1];
-            try { sock.send(new DatagramPacket(packet, packet.length, host, DATALINK_PORT)); }
+            try { sock.send(new DatagramPacket(packet, packet.length, host, activePort)); }
             catch (IOException ignored) {}
             e[2] = now;
         }
@@ -239,6 +314,7 @@ public final class Datalink {
                 continue;
             }
             long now = System.currentTimeMillis();
+            packetsReceived++;
             lastPacketAt = now;
             int len = p.getLength();
             if (len < DatalinkProtocol.VIDEO_HEADER_SIZE) continue;

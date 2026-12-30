@@ -69,6 +69,13 @@ public final class ProtocolTest {
         check(Duml.appInfoReply().length == 62, "app info reply 62 bytes");
         check(Duml.registerPayload()[1] == 'A' && Duml.registerPayload()[3] == 'P', "APP marker");
 
+        // Topic subscription payload (00/99), vector from osmocam protocol docs:
+        // struct <4sI3xHH of (02 02 00 00, 0x6A00, len+6, len) + name + 4 zeros.
+        byte[] topic = Duml.topicSubscription("cam_expo_param", 0x6A00);
+        check(hex(topic).equals("02020000006a000000000014000e00"
+                + "63616d5f6578706f5f706172616d00000000"), "topic subscription payload vector");
+        check(Duml.ADDR_TOPICS == 0x28, "topics address 0x28");
+
         // Link packet header + xor.
         byte[] lp = DatalinkProtocol.linkPacket(5, 0x1234, 0x0100, new byte[]{1, 2, 3});
         check(DatalinkProtocol.getU16(lp, 0) == (0x8000 | 11), "link header length field");

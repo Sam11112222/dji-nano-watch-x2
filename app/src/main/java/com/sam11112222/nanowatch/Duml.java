@@ -23,6 +23,7 @@ public final class Duml {
     public static final int ADDR_LIVEVIEW = 0x41;
     public static final int ADDR_SESSION = 0xF0;
     public static final int ADDR_WAKE = 0x1C;
+    public static final int ADDR_TOPICS = 0x28;
 
     private static final int[] CRC8_TABLE = reflectedTable(0x8C, 8);
     private static final int[] CRC16_TABLE = reflectedTable(0x8408, 16);
@@ -160,6 +161,26 @@ public final class Duml {
         o.write(2); o.write(8);
         for (int i = 0; i < tail; i++) o.write(0);
         return o.toByteArray();
+    }
+
+    /**
+     * Payload of a 00/99 subscription to a named status topic (sent to ADDR_TOPICS).
+     * Layout from the MIT-licensed osmocam/osmo-client protocol docs:
+     * 02 02 00 00 | subscription id u32le | 3 zero bytes | (name len+6) u16le |
+     * name len u16le | name | 4 zero bytes. Camera replies 00 = subscribed,
+     * 01 = no such topic on this model; re-subscribing does not duplicate pushes.
+     */
+    public static byte[] topicSubscription(String name, int subscriptionId) {
+        byte[] raw = name.getBytes(StandardCharsets.UTF_8);
+        byte[] p = new byte[15 + raw.length + 4];
+        p[0] = 0x02; p[1] = 0x02;
+        p[4] = (byte) subscriptionId; p[5] = (byte) (subscriptionId >>> 8);
+        p[6] = (byte) (subscriptionId >>> 16); p[7] = (byte) (subscriptionId >>> 24);
+        int withHeader = raw.length + 6;
+        p[11] = (byte) withHeader; p[12] = (byte) (withHeader >>> 8);
+        p[13] = (byte) raw.length; p[14] = (byte) (raw.length >>> 8);
+        System.arraycopy(raw, 0, p, 15, raw.length);
+        return p;
     }
 
     /** 64-byte registration payload for 00/81 on the datalink. */
