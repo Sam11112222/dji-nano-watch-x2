@@ -28,12 +28,15 @@ public final class VideoDecoder {
     private volatile Surface surface;
     private Thread thread;
     private int currentCodec = -1;
-    private boolean firstFrameSent = false;
+    private volatile boolean firstFrameSent = false;
     public volatile int dropped = 0;
 
     public VideoDecoder(Listener listener) { this.listener = listener; }
 
     public void setSurface(Surface surface) { this.surface = surface; }
+
+    /** Next decoded frame counts as a first frame again (new session). */
+    public void resetFirstFrame() { firstFrameSent = false; }
 
     public void start() {
         if (running) return;
@@ -73,6 +76,7 @@ public final class VideoDecoder {
                 if (surface == null || !surface.isValid()) continue;
                 if (codec == null || au.codec != currentCodec) {
                     if (codec != null) { try { codec.stop(); codec.release(); } catch (Exception ignored) {} }
+                    firstFrameSent = false;
                     codec = createCodec(au);
                     currentCodec = au.codec;
                     if (codec == null) continue;
@@ -140,8 +144,12 @@ public final class VideoDecoder {
                     h = f.getInteger("crop-bottom") - f.getInteger("crop-top") + 1;
                 listener.onVideoSize(w, h);
             } else if (idx >= 0) {
-                codec.releaseOutputBuffer(idx, info.size > 0);
-                if (info.size > 0 && !firstFrameSent) {
+                // Any output buffer is a decoded frame. Do not gate on
+                // info.size: some devices report size 0 for buffers rendered
+                // straight to the surface, which left the "waiting for
+                // picture" overlay up over a live picture on the real watch.
+                codec.releaseOutputBuffer(idx, true);
+                if (!firstFrameSent) {
                     firstFrameSent = true;
                     listener.onFirstFrame();
                 }

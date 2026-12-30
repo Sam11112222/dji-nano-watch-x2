@@ -48,7 +48,7 @@ EOF
   "$BT/aapt2" link -o "$work/unsigned.apk" \
     -I "$ANDROID_JAR" --manifest "$work/AndroidManifest.xml" \
     --min-sdk-version 29 --target-sdk-version 34 \
-    --version-code 3 --version-name 1.2 \
+    --version-code 4 --version-name 1.3 \
     "$work/res.zip"
 
   find app/src/main/java -name '*.java' > "$work/sources.txt"

@@ -6,8 +6,12 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Matrix;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.graphics.SurfaceTexture;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
@@ -55,10 +59,11 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private TextureView texture;
-    private TextView statusBar, centerText, diagText;
+    private TextView statusBar, recIndicator, titleText, subtitleText, centerText, diagText;
+    private View viewfinderOverlay;
     private ScrollView centerScroll;
     private LinearLayout centerPanel, bottomBar;
-    private Button primaryBtn, recordBtn, wifiSettingsBtn, manualContinueBtn;
+    private Button primaryBtn, recordBtn, zoomBtn, wifiSettingsBtn, manualContinueBtn;
     private Button scanBtn, cancelScanBtn;
     private VideoDecoder decoder;
     private BleLink ble;
@@ -88,6 +93,15 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private int stallKeyframeRequests = 0;
     private boolean controlsVisible = true;
 
+    /** While streaming, controls fade away a few seconds after they appear. */
+    private static final long AUTO_HIDE_MS = 3500;
+    private final Runnable autoHideControls = () -> {
+        if (streaming && controlsVisible) {
+            controlsVisible = false;
+            applyControlsVisibility();
+        }
+    };
+
     private final Runnable watchdog = new Runnable() {
         @Override public void run() {
             tickWatchdog();
@@ -108,14 +122,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                 ui.post(() -> showCenter(message + "\n可点「断开」后重新连接", true));
             }
             @Override public void onFirstFrame() {
-                ui.post(() -> {
-                    streaming = true;
-                    reconnectAttempts = 0;
-                    stallKeyframeRequests = 0;
-                    hideCenter();
-                    updateStatus();
-                    updateButtons();
-                });
+                ui.post(() -> markStreaming());
             }
         });
         decoder.start();
@@ -132,16 +139,141 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         return t;
     }
 
+    /** Density-independent size, so layout is designed for the 466x466 round
+     *  screen (about 233dp across at 320dpi), not for a phone. */
+    private int dp(float v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private GradientDrawable capsule(int fillColor) {
+        return capsule(fillColor, 0);
+    }
+
+    /** Frosted-glass capsule: translucent fill, hairline stroke. */
+    private GradientDrawable capsule(int fillColor, int strokeColor) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.RECTANGLE);
+        d.setCornerRadius(dp(999));
+        d.setColor(fillColor);
+        if (strokeColor != 0) d.setStroke(dp(1), strokeColor);
+        return d;
+    }
+
+    /** The one accent in the UI: a restrained blue gradient capsule. */
+    private GradientDrawable gradientCapsule() {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xFF2F81F7, 0xFF1F6FEB});
+        d.setShape(GradientDrawable.RECTANGLE);
+        d.setCornerRadius(dp(999));
+        d.setStroke(dp(1), 0x66FFFFFF);
+        return d;
+    }
+
+    /** Fade a control in/out instead of popping; no-op if already there. */
+    private void fadeTo(View v, boolean visible) {
+        boolean shown = v.getVisibility() == View.VISIBLE;
+        if (visible == shown && (v.getAlpha() == 1f || !visible)) return;
+        v.animate().cancel();
+        if (visible) {
+            v.setAlpha(0f);
+            v.setVisibility(View.VISIBLE);
+            v.animate().alpha(1f).setDuration(220).start();
+        } else {
+            v.animate().alpha(0f).setDuration(220)
+                    .withEndAction(() -> v.setVisibility(View.GONE)).start();
+        }
+    }
+
+    /**
+     * Camera-viewfinder dressing for the idle/connecting screen: thin corner
+     * brackets on the inscribed square of the 466 circle, a faint ring and a
+     * centre crosshair. Drawn, not an image, so it costs nothing.
+     */
+    private View makeViewfinderOverlay() {
+        return new View(this) {
+            private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            @Override protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                float w = getWidth(), h = getHeight();
+                float cx = w / 2f, cy = h / 2f;
+                float r = Math.min(w, h) / 2f;
+                // Faint ring just inside the round edge.
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(dp(1));
+                paint.setColor(0x2EFFFFFF);
+                canvas.drawCircle(cx, cy, r - dp(7), paint);
+                // Corner brackets on the inscribed square (side = r*sqrt2).
+                float half = r * 0.7071f;
+                float left = cx - half, right = cx + half;
+                float top = cy - half, bottom = cy + half;
+                float len = dp(22);
+                paint.setStrokeWidth(dp(2));
+                paint.setColor(0xB3FFFFFF);
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                // top-left
+                canvas.drawLine(left, top + len, left, top, paint);
+                canvas.drawLine(left, top, left + len, top, paint);
+                // top-right
+                canvas.drawLine(right - len, top, right, top, paint);
+                canvas.drawLine(right, top, right, top + len, paint);
+                // bottom-left
+                canvas.drawLine(left, bottom - len, left, bottom, paint);
+                canvas.drawLine(left, bottom, left + len, bottom, paint);
+                // bottom-right
+                canvas.drawLine(right - len, bottom, right, bottom, paint);
+                canvas.drawLine(right, bottom - len, right, bottom, paint);
+                // Centre crosshair with a gap, plus a tiny centre dot.
+                paint.setStrokeWidth(dp(1));
+                paint.setColor(0x66FFFFFF);
+                float gap = dp(7), arm = dp(16);
+                canvas.drawLine(cx - arm, cy, cx - gap, cy, paint);
+                canvas.drawLine(cx + gap, cy, cx + arm, cy, paint);
+                canvas.drawLine(cx, cy - arm, cx, cy - gap, paint);
+                canvas.drawLine(cx, cy + gap, cx, cy + arm, paint);
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(0x99FFFFFF);
+                canvas.drawCircle(cx, cy, dp(1.5f), paint);
+            }
+        };
+    }
+
+    private GradientDrawable circle(int fillColor, int strokeColor) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(fillColor);
+        if (strokeColor != 0) d.setStroke(dp(1.5f), strokeColor);
+        return d;
+    }
+
+    /** Small translucent capsule button: readable and tappable, never a big
+     *  blue rectangle over the picture. */
     private Button button(String label) {
         Button b = new Button(this);
-        b.setText(label); b.setTextSize(14);
+        b.setText(label);
+        b.setTextSize(13);
         b.setTextColor(Color.WHITE);
-        b.setBackgroundColor(0xCC1F6FEB);
+        b.setAllCaps(false);
+        b.setBackground(capsule(0x59000000, 0x40FFFFFF));
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(16), dp(8), dp(16), dp(8));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(6, 4, 6, 4);
+        lp.setMargins(dp(4), dp(3), dp(4), dp(3));
         b.setLayoutParams(lp);
-        b.setPadding(16, 8, 16, 8);
+        return b;
+    }
+
+    /** Quiet secondary entry (e.g. port scan): small text, no fill. */
+    private Button quietButton(String label) {
+        Button b = button(label);
+        b.setTextSize(12);
+        b.setTextColor(0xFF9ECBFF);
+        b.setBackground(capsule(0x00000000));
+        b.setPadding(dp(10), dp(6), dp(10), dp(6));
         return b;
     }
 
@@ -154,32 +286,70 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         root.addView(texture, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        statusBar = text("", 13, Color.WHITE);
-        statusBar.setBackgroundColor(0x99000000);
-        statusBar.setPadding(10, 6, 10, 6);
+        viewfinderOverlay = makeViewfinderOverlay();
+        root.addView(viewfinderOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        // Top status capsule, inside the circle's inscribed safe area:
+        // on a 466px screen the chord near the top is narrow, so keep it
+        // short, centred and ~14dp below the top edge.
+        statusBar = text("", 12, Color.WHITE);
+        statusBar.setBackground(capsule(0x59000000, 0x33FFFFFF));
+        statusBar.setPadding(dp(12), dp(4), dp(12), dp(4));
         FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         sp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        sp.topMargin = 26;
+        sp.topMargin = dp(16);
         root.addView(statusBar, sp);
 
+        // Recording indicator: the only thing left on screen while recording
+        // with controls auto-hidden. Small red dot + elapsed time.
+        recIndicator = text("", 12, 0xFFFF6B6B);
+        recIndicator.setBackground(capsule(0x59000000, 0x33FF6B6B));
+        recIndicator.setPadding(dp(10), dp(3), dp(10), dp(3));
+        recIndicator.setVisibility(View.GONE);
+        FrameLayout.LayoutParams rp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        rp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        rp.topMargin = dp(16);
+        root.addView(recIndicator, rp);
+
+        // Centre panel: idle / connecting / failure / scanning only. Never
+        // shown over the live picture. Kept inside the inscribed square of
+        // the 466 circle (side ~330px, ~165dp) with room for the bottom
+        // controls, so nothing is clipped by the round edge.
         centerPanel = new LinearLayout(this);
         centerPanel.setOrientation(LinearLayout.VERTICAL);
         centerPanel.setGravity(Gravity.CENTER_HORIZONTAL);
-        centerPanel.setPadding(8, 4, 8, 4);
-        centerText = text("", 15, Color.WHITE);
-        centerText.setLineSpacing(3, 1.08f);
+        subtitleText = text("OSMO NANO · LIVE VIEW", 10, 0xFF8E8E93);
+        subtitleText.setLetterSpacing(0.18f);
+        subtitleText.setVisibility(View.GONE);
+        centerPanel.addView(subtitleText);
+        titleText = text("Nano 取景器", 22, Color.WHITE);
+        titleText.setTypeface(Typeface.DEFAULT_BOLD);
+        titleText.setLetterSpacing(0.04f);
+        titleText.setPadding(0, dp(2), 0, 0);
+        titleText.setVisibility(View.GONE);
+        centerPanel.addView(titleText);
+        centerText = text("", 13.5f, 0xFFE8E8E8);
+        centerText.setLineSpacing(2, 1.12f);
+        centerText.setPadding(0, dp(6), 0, 0);
+        diagText = text("", 11, 0xFF9ECBFF);
+        diagText.setLineSpacing(2, 1.08f);
+        diagText.setPadding(0, dp(8), 0, 0);
+        diagText.setVisibility(View.GONE);
+        LinearLayout centerContent = new LinearLayout(this);
+        centerContent.setOrientation(LinearLayout.VERTICAL);
+        centerContent.setGravity(Gravity.CENTER_HORIZONTAL);
+        centerContent.addView(centerText);
+        centerContent.addView(diagText);
         centerScroll = new ScrollView(this);
         centerScroll.setFillViewport(true);
-        centerScroll.addView(centerText, new ScrollView.LayoutParams(
+        centerScroll.setVerticalScrollBarEnabled(false);
+        centerScroll.addView(centerContent, new ScrollView.LayoutParams(
                 ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
         centerPanel.addView(centerScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-        diagText = text("", 11, 0xFF9ECBFF);
-        diagText.setLineSpacing(2, 1.05f);
-        diagText.setVisibility(View.GONE);
-        centerPanel.addView(diagText, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         wifiSettingsBtn = button("打开 Wi-Fi 设置");
         wifiSettingsBtn.setVisibility(View.GONE);
         wifiSettingsBtn.setOnClickListener(v -> openWifiSettings());
@@ -188,7 +358,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         manualContinueBtn.setVisibility(View.GONE);
         manualContinueBtn.setOnClickListener(v -> { wantConnected = true; startDatalink(); });
         centerPanel.addView(manualContinueBtn);
-        scanBtn = button("扫描端口连接");
+        scanBtn = quietButton("扫描端口连接");
         scanBtn.setVisibility(View.GONE);
         scanBtn.setOnClickListener(v -> startPortScan());
         centerPanel.addView(scanBtn);
@@ -196,32 +366,72 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         cancelScanBtn.setVisibility(View.GONE);
         cancelScanBtn.setOnClickListener(v -> cancelPortScan());
         centerPanel.addView(cancelScanBtn);
-        // Keep the panel inside the round screen's safe area and clear of the
-        // bottom bar: side margins ~12% of a 466px screen, top below the status
-        // bar, bottom reserved for the bottom buttons so nothing overlaps.
         FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
-        cp.leftMargin = 58; cp.rightMargin = 58;
-        cp.topMargin = 66; cp.bottomMargin = 104;
+        // 466px circle: inscribed square starts ~68px (34dp) from each edge.
+        // Side margins 40dp keep text/buttons clear of the arc; bottom
+        // reserves the arc-hugging control row.
+        cp.leftMargin = dp(40); cp.rightMargin = dp(40);
+        cp.topMargin = dp(44); cp.bottomMargin = dp(64);
         root.addView(centerPanel, cp);
 
+        // Bottom controls hugging the round bottom arc: a small round record
+        // button and a small translucent disconnect capsule. Nothing big,
+        // nothing blue, nothing covering the middle of the frame.
         bottomBar = new LinearLayout(this);
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
         bottomBar.setGravity(Gravity.CENTER);
+        recordBtn = new Button(this);
+        recordBtn.setText("\u25CF");
+        recordBtn.setTextSize(18);
+        recordBtn.setTextColor(0xFFFF3B30);
+        recordBtn.setAllCaps(false);
+        recordBtn.setBackground(circle(0x66000000, 0xCCFFFFFF));
+        recordBtn.setMinWidth(0);
+        recordBtn.setMinimumWidth(0);
+        recordBtn.setMinHeight(0);
+        recordBtn.setMinimumHeight(0);
+        recordBtn.setPadding(0, 0, 0, 0);
+        recordBtn.setVisibility(View.GONE);
+        recordBtn.setOnClickListener(v -> onRecordPressed());
+        LinearLayout.LayoutParams recLp = new LinearLayout.LayoutParams(dp(46), dp(46));
+        recLp.setMargins(dp(4), dp(2), dp(4), dp(2));
+        recordBtn.setLayoutParams(recLp);
         primaryBtn = button("连接相机");
         primaryBtn.setOnClickListener(v -> {
             if (wantConnected) disconnectAll("已断开");
             else startConnect();
         });
         bottomBar.addView(primaryBtn);
-        recordBtn = button("开始录制");
-        recordBtn.setVisibility(View.GONE);
-        recordBtn.setOnClickListener(v -> onRecordPressed());
         bottomBar.addView(recordBtn);
+        zoomBtn = new Button(this);
+        zoomBtn.setText("\u2295");
+        zoomBtn.setTextSize(15);
+        zoomBtn.setTextColor(Color.WHITE);
+        zoomBtn.setAllCaps(false);
+        zoomBtn.setBackground(circle(0x59000000, 0x40FFFFFF));
+        zoomBtn.setMinWidth(0);
+        zoomBtn.setMinimumWidth(0);
+        zoomBtn.setMinHeight(0);
+        zoomBtn.setMinimumHeight(0);
+        zoomBtn.setPadding(0, 0, 0, 0);
+        zoomBtn.setVisibility(View.GONE);
+        zoomBtn.setOnClickListener(v -> {
+            fillMode = !fillMode;
+            panX = 0; panY = 0;
+            applyTransform();
+            updateStatus();
+            updateButtons();
+            scheduleAutoHide();
+        });
+        LinearLayout.LayoutParams zoomLp = new LinearLayout.LayoutParams(dp(38), dp(38));
+        zoomLp.setMargins(dp(4), dp(2), dp(4), dp(2));
+        zoomBtn.setLayoutParams(zoomLp);
+        bottomBar.addView(zoomBtn);
         FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         bp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        bp.bottomMargin = 20;
+        bp.bottomMargin = dp(18);
         root.addView(bottomBar, bp);
 
         GestureDetector gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
@@ -229,13 +439,20 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                 fillMode = !fillMode;
                 panX = 0; panY = 0;
                 applyTransform();
-                toast(fillMode ? "放大裁切（可拖动画面）" : "完整显示（四角在圆内）");
+                updateStatus();
+                if (streaming) {
+                    controlsVisible = true;
+                    applyControlsVisibility();
+                    scheduleAutoHide();
+                }
                 return true;
             }
             @Override public boolean onSingleTapConfirmed(MotionEvent e) {
+                if (!streaming) return true;
                 controlsVisible = !controlsVisible;
-                statusBar.setVisibility(controlsVisible ? View.VISIBLE : View.GONE);
-                bottomBar.setVisibility(controlsVisible ? View.VISIBLE : View.GONE);
+                applyControlsVisibility();
+                if (controlsVisible) scheduleAutoHide();
+                else cancelAutoHide();
                 return true;
             }
             @Override public boolean onScroll(MotionEvent e1, MotionEvent e2, float dx, float dy) {
@@ -249,6 +466,56 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         });
         texture.setOnTouchListener((v, event) -> gestures.onTouchEvent(event));
         setContentView(root);
+    }
+
+    /** First frame is on screen: clear every overlay except the minimal
+     *  controls, which then auto-hide after a few seconds. */
+    private void markStreaming() {
+        if (!wantConnected) return;
+        boolean wasStreaming = streaming;
+        streaming = true;
+        reconnectAttempts = 0;
+        stallKeyframeRequests = 0;
+        hideCenter();
+        updateStatus();
+        updateButtons();
+        if (!wasStreaming) {
+            controlsVisible = true;
+            applyControlsVisibility();
+            scheduleAutoHide();
+        }
+    }
+
+    private void scheduleAutoHide() {
+        cancelAutoHide();
+        if (streaming) ui.postDelayed(autoHideControls, AUTO_HIDE_MS);
+    }
+
+    private void cancelAutoHide() {
+        ui.removeCallbacks(autoHideControls);
+    }
+
+    /** Single place deciding what overlays the picture. While streaming with
+     *  controls hidden, only the tiny recording indicator may remain. */
+    private void applyControlsVisibility() {
+        boolean panelShown = centerPanel.getVisibility() == View.VISIBLE;
+        boolean showControls = controlsVisible || !streaming;
+        fadeTo(statusBar, showControls && !isRecording());
+        fadeTo(recIndicator, isRecording() && (streaming || panelShown));
+        fadeTo(bottomBar, showControls && !panelButtonsShown());
+        // Viewfinder dressing only while there is no picture to look at.
+        viewfinderOverlay.setVisibility(panelShown && !streaming
+                ? View.VISIBLE : View.GONE);
+    }
+
+    private boolean isRecording() {
+        return recordState == 2 || recordState == 1 || recordState == 3;
+    }
+
+    /** Only while scanning does the panel replace the bottom bar; otherwise
+     *  the panel reserves bottom space so both can show without overlap. */
+    private boolean panelButtonsShown() {
+        return cancelScanBtn.getVisibility() == View.VISIBLE;
     }
 
     /** Fit: whole 16:9 frame inscribed in the circle. Fill: height fills screen, drag to pan. */
@@ -281,23 +548,25 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
 
     private void showCenter(String message, boolean showWifiButtons, boolean showScanButton) {
+        cancelAutoHide();
+        controlsVisible = true;
+        titleText.setVisibility(View.GONE);
+        subtitleText.setVisibility(View.GONE);
         centerText.setText(message);
         centerPanel.setVisibility(View.VISIBLE);
         wifiSettingsBtn.setVisibility(showWifiButtons ? View.VISIBLE : View.GONE);
         manualContinueBtn.setVisibility(showWifiButtons ? View.VISIBLE : View.GONE);
         scanBtn.setVisibility(showScanButton ? View.VISIBLE : View.GONE);
         cancelScanBtn.setVisibility(View.GONE);
-        // The centre Wi-Fi buttons and the bottom bar would overlap on the
-        // round screen; show only one set at a time.
-        bottomBar.setVisibility(showWifiButtons || showScanButton || !controlsVisible
-                ? View.GONE : View.VISIBLE);
         refreshDiag();
+        applyControlsVisibility();
         centerScroll.post(() -> centerScroll.scrollTo(0, 0));
     }
 
     private void hideCenter() {
         centerPanel.setVisibility(View.GONE);
-        bottomBar.setVisibility(controlsVisible ? View.VISIBLE : View.GONE);
+        diagText.setVisibility(View.GONE);
+        applyControlsVisibility();
     }
 
     private void refreshDiag() {
@@ -308,7 +577,11 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             sb.append(datalinkDiag);
         }
         diagText.setText(sb.toString());
-        diagText.setVisibility(sb.length() > 0 ? View.VISIBLE : View.GONE);
+        // Diagnostics belong to the failure/scan panel only, never over
+        // the live picture.
+        diagText.setVisibility(sb.length() > 0
+                && centerPanel.getVisibility() == View.VISIBLE
+                ? View.VISIBLE : View.GONE);
     }
 
     private void setNetworkDiag(String diag) {
@@ -322,38 +595,46 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         String saved = prefs.getString("cameraName", null);
         if (ssid == null) ssid = prefs.getString("ssid", null);
         if (wifiPassword == null) wifiPassword = prefs.getString("wifiPassword", null);
+        String message;
+        boolean wifiButtons;
         if (BuildVariant.MANUAL_WIFI) {
-            showCenter("Nano 取景器（手动 Wi-Fi 版）\n\n"
-                    + "1. 先让相机开机，并关闭手机 DJI Mimo\n"
-                    + "2. 在手表 Wi-Fi 设置里连接相机热点\n"
-                    + "   （名称以相机无线信息为准，改过设备名\n"
-                    + "    就不是 OsmoNano 开头；密码在相机\n"
-                    + "    设置/说明书中，或先用直连版获取）\n"
-                    + "3. 回到这里点「连接相机」", true, true);
+            message = "手动 Wi-Fi 版\n\n"
+                    + "相机开机、关闭手机 DJI Mimo，\n"
+                    + "在手表 Wi-Fi 设置里连上相机热点\n"
+                    + "（名称以相机无线信息为准），\n"
+                    + "回来点「连接相机」";
+            wifiButtons = true;
         } else if (saved != null) {
             int savedPort = prefs.getInt("datalinkPort", 0);
-            showCenter("Nano 取景器\n\n上次相机：" + saved + "\n点「连接相机」一键重连"
-                    + (savedPort > 0 ? "\n已保存数据端口：" + savedPort : "")
-                    + "\n\n请确认相机已开机、手机 DJI Mimo 已关闭", false, true);
+            message = "上次相机：" + saved
+                    + (savedPort > 0 ? "\n数据端口：" + savedPort : "")
+                    + "\n\n相机开机、关闭手机 DJI Mimo，\n点「连接相机」一键重连";
+            wifiButtons = false;
         } else {
-            showCenter("Nano 取景器\n\n点「连接相机」后将通过蓝牙寻找\nOsmo Nano 并自动连接其 Wi-Fi\n\n"
-                    + "请确认相机已开机、手机 DJI Mimo 已关闭", false, true);
+            message = "通过蓝牙寻找 Osmo Nano，\n自动连接它的 Wi-Fi\n\n"
+                    + "相机开机、关闭手机 DJI Mimo，\n点「连接相机」开始";
+            wifiButtons = false;
         }
+        showCenter(message, wifiButtons, true);
+        titleText.setVisibility(View.VISIBLE);
+        subtitleText.setVisibility(View.VISIBLE);
         updateStatus();
         updateButtons();
     }
 
     private void updateStatus() {
         StringBuilder sb = new StringBuilder();
-        if (streaming) sb.append("● 实时画面");
+        if (streaming) sb.append("\u25CF 已连接");
+        else if (scanning) sb.append("扫描中…");
         else if (wantConnected) sb.append("连接中…");
         else sb.append("未连接");
-        if (batteryPercent >= 0) sb.append("  电量 ").append(batteryPercent).append('%');
-        if (recordState == 2) sb.append("  ●录制中 ").append(formatTime(recordElapsed));
-        else if (recordState == 1) sb.append("  正在开始录制…");
-        else if (recordState == 3) sb.append("  正在停止…");
-        if (streaming) sb.append(fillMode ? "  放大" : "  完整");
+        if (batteryPercent >= 0) sb.append(" · ").append(batteryPercent).append('%');
+        if (streaming && fillMode) sb.append(" · 放大");
         statusBar.setText(sb.toString());
+        if (recordState == 2) recIndicator.setText("\u25CF " + formatTime(recordElapsed));
+        else if (recordState == 1) recIndicator.setText("\u25CF 开始录制…");
+        else if (recordState == 3) recIndicator.setText("\u25CF 停止中…");
+        applyControlsVisibility();
     }
 
     private String formatTime(int sec) {
@@ -361,11 +642,42 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
 
     private void updateButtons() {
-        primaryBtn.setText(wantConnected ? "断开" : "连接相机");
+        if (wantConnected) {
+            // Streaming/connecting: small frosted disconnect icon, out of
+            // the way of the picture.
+            primaryBtn.setText("\u2715");
+            primaryBtn.setTextSize(13);
+            primaryBtn.setBackground(circle(0x59000000, 0x40FFFFFF));
+            primaryBtn.setPadding(0, 0, 0, 0);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(38), dp(38));
+            lp.setMargins(dp(4), dp(2), dp(4), dp(2));
+            primaryBtn.setLayoutParams(lp);
+        } else {
+            // Idle: the one clear primary action, accent gradient capsule.
+            primaryBtn.setText("连接相机");
+            primaryBtn.setTextSize(15);
+            primaryBtn.setBackground(gradientCapsule());
+            primaryBtn.setPadding(dp(24), dp(10), dp(24), dp(10));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(dp(4), dp(3), dp(4), dp(3));
+            primaryBtn.setLayoutParams(lp);
+        }
+        zoomBtn.setVisibility(streaming ? View.VISIBLE : View.GONE);
+        zoomBtn.setText(fillMode ? "\u2296" : "\u2295");
         recordBtn.setVisibility(streaming ? View.VISIBLE : View.GONE);
-        if (captureMode == 0x05) recordBtn.setText("拍照");
-        else if (recordState == 2) recordBtn.setText("停止录制");
-        else recordBtn.setText("开始录制");
+        if (captureMode == 0x05) {
+            recordBtn.setText("\u25CB");
+            recordBtn.setTextColor(Color.WHITE);
+        } else if (recordState == 2) {
+            recordBtn.setText("\u25A0");
+            recordBtn.setTextColor(0xFFFF3B30);
+        } else {
+            recordBtn.setText("\u25CF");
+            recordBtn.setTextColor(0xFFFF3B30);
+        }
+        applyControlsVisibility();
     }
 
     private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
@@ -532,6 +844,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             showCenter("正在连接相机（192.168.2.1）…", false);
         }
         stopDatalink();
+        decoder.resetFirstFrame();
         datalink = new Datalink(datalinkListener);
         datalink.setSocketBinder(socketBinderFor(network));
         datalink.setPreferredPort(prefs().getInt("datalinkPort", 0));
@@ -669,6 +982,11 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private final Datalink.Listener datalinkListener = new Datalink.Listener() {
         @Override public void onAccessUnit(byte[] au, boolean keyframe, int codec) {
             decoder.feed(au, keyframe, codec);
+            if (keyframe && wantConnected && !streaming) {
+                // Belt and braces with the decoder's first-frame callback:
+                // video is flowing, so the waiting overlay must go.
+                ui.post(() -> markStreaming());
+            }
         }
         @Override public void onCameraStatus(int rs, int mode, int elapsed, int remain) {
             ui.post(() -> {
@@ -805,14 +1123,18 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
 
     private void showScanning(String message) {
+        cancelAutoHide();
+        controlsVisible = true;
+        titleText.setVisibility(View.GONE);
+        subtitleText.setVisibility(View.GONE);
         centerText.setText(message);
         centerPanel.setVisibility(View.VISIBLE);
         wifiSettingsBtn.setVisibility(View.GONE);
         manualContinueBtn.setVisibility(View.GONE);
         scanBtn.setVisibility(View.GONE);
         cancelScanBtn.setVisibility(View.VISIBLE);
-        bottomBar.setVisibility(View.GONE);
         refreshDiag();
+        applyControlsVisibility();
     }
 
     private void cancelPortScan() {
@@ -879,6 +1201,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private void disconnectAll(String message) {
         wantConnected = false;
         streaming = false;
+        cancelAutoHide();
+        controlsVisible = true;
+        decoder.resetFirstFrame();
         stopPortScan();
         stopDatalink();
         if (ble != null) { ble.close(); ble = null; }
