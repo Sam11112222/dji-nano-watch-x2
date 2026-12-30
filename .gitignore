@@ -6,3 +6,4 @@ dist/
 *.idsig
 .gradle/
 local.properties
+!apk/*.apk

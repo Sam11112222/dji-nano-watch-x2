@@ -14,6 +14,13 @@
 
 ---
 
+## ⬇️ 下载 APK（1.5，已编译好）
+
+- **[NanoWatch-V1-direct.apk](apk/NanoWatch-V1-direct.apk)** — 直连版（推荐）：蓝牙配对后自动加入相机 Wi-Fi
+- **[NanoWatch-V2-manual-wifi.apk](apk/NanoWatch-V2-manual-wifi.apk)** — 手动 Wi-Fi 版：先手动连相机热点再取流
+
+两个版本可同时安装，覆盖升级用同一签名。源码就在本仓库，构建方法见下方。
+
 ## ✨ 功能
 
 - **实时取景**：BLE 配对 → 自动获取相机 Wi-Fi → 加入相机热点 → UDP DUML 数据链路 →
