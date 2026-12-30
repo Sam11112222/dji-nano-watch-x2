@@ -1,0 +1,25 @@
+NanoWatch (dji-nano-watch-x2)
+Copyright (c) 2026 Sam11112222
+
+This is an unofficial, independent interoperability project. It is not affiliated
+with, endorsed by, or sponsored by DJI. DJI, Osmo and Osmo Nano are trademarks of
+their respective owners. No DJI proprietary code is included, copied, or
+redistributed; the implementation is original and based solely on the public
+protocol documentation of the open-source projects below.
+
+Protocol references (thank you):
+- KonradIT/osmosis (MIT) — MEDIA_PROTOCOL.md and docs/01-protocol-map.md:
+  BLE GATT setup (fff4/fff5, MTU 500, arm write), pairing, DUML framing,
+  Wi-Fi credential commands, datalink sequencing. The pairing app identity
+  string is the one that project uses, so a camera that already trusts it
+  recognises this app too.
+- luisreysan/osmocam and muhammedaksam/osmo-client (MIT) — docs/PROTOCOL.md:
+  UDP datalink handshake/ack/resend rules, live-view start sequence
+  (00/81, 02/09, 09/A8), picture-header reassembly, private-SEI removal,
+  camera status (02/80) and battery (0D/02) layouts, record/photo commands.
+- erik-sutton95/OpenPocketCine (Apache-2.0) — corroborating notes on the
+  BLE -> SoftAP -> UDP datalink live-view flow.
+
+Licenses of the references: MIT (osmosis, osmocam, osmo-client) and
+Apache-2.0 (OpenPocketCine). This project's own code is MIT licensed;
+see LICENSE.

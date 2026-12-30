@@ -1,0 +1,165 @@
+import com.sam11112222.nanowatch.DatalinkProtocol;
+import com.sam11112222.nanowatch.Duml;
+import com.sam11112222.nanowatch.Nal;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/** Desktop JVM tests for the pure protocol layer. Run via ./run-tests.sh */
+public final class ProtocolTest {
+    private static int checks = 0;
+
+    private static void check(boolean cond, String name) {
+        checks++;
+        if (!cond) throw new AssertionError("FAILED: " + name);
+        System.out.println("ok - " + name);
+    }
+
+    private static byte[] hex(String s) {
+        byte[] out = new byte[s.length() / 2];
+        for (int i = 0; i < out.length; i++)
+            out[i] = (byte) Integer.parseInt(s.substring(i * 2, i * 2 + 2), 16);
+        return out;
+    }
+
+    private static String hex(byte[] b) {
+        StringBuilder sb = new StringBuilder();
+        for (byte x : b) sb.append(String.format("%02x", x));
+        return sb.toString();
+    }
+
+    public static void main(String[] args) {
+        // Known DUML vectors documented in osmosis MEDIA_PROTOCOL.md.
+        // Record start: 02/02 payload 01, seq bytes 02 04 (LE 0x0402)
+        Duml.Message rec = new Duml.Message(0x02, 0x01, 0x0402, 0x40, 0x02, 0x02, new byte[]{1});
+        check(hex(rec.encode()).equals("550e046602010204400202014e61"),
+                "DUML encode matches documented record-start frame");
+        Duml.Message stop = new Duml.Message(0x02, 0x01, 0x0402, 0x40, 0x02, 0x02, new byte[]{0});
+        check(hex(stop.encode()).equals("550e04660201020440020200c770"),
+                "DUML encode matches documented record-stop frame");
+        Duml.Message mode = new Duml.Message(0x02, 0x01, 0x0402, 0x40, 0x02, 0xE1, new byte[]{1});
+        check(hex(mode.encode()).equals("550e0466020102044002e101bfa2"),
+                "DUML encode matches documented video-mode frame");
+
+        // Pairing frame structure: 07/45, identity+token pack-strings.
+        byte[] pairing = Duml.pairingMessage().encode();
+        check(pairing[0] == 0x55 && pairing[9] == 0x07 && pairing[10] == 0x45, "pairing cmd 07/45");
+        check(pairing[11] == 32, "pairing identity length 32");
+        check(new String(pairing, 12, 32).equals(Duml.APP_IDENTITY), "pairing identity value");
+        check(pairing[44] == 4 && new String(pairing, 45, 4).equals("osmo"), "pairing token osmo");
+        List<Duml.Message> parsed = Duml.parseAll(pairing, 0, pairing.length);
+        check(parsed.size() == 1 && parsed.get(0).cmdId == 0x45, "pairing frame round-trips CRC");
+
+        // FrameReader: split delivery + leading noise + bad CRC dropped.
+        Duml.FrameReader reader = new Duml.FrameReader();
+        byte[] frame = rec.encode();
+        List<Duml.Message> got = new ArrayList<>();
+        got.addAll(reader.feed(new byte[]{0x00, 0x11, 0x55}));
+        got.addAll(reader.feed(Arrays.copyOfRange(frame, 1, 7)));
+        check(got.isEmpty(), "split frame not delivered early");
+        got.addAll(reader.feed(Arrays.copyOfRange(frame, 7, frame.length)));
+        check(got.size() == 1 && got.get(0).cmdSet == 0x02 && got.get(0).payload[0] == 1,
+                "split frame reassembled");
+        byte[] bad = frame.clone(); bad[bad.length - 1] ^= 0xFF;
+        check(new Duml.FrameReader().feed(bad).isEmpty(), "bad CRC16 frame dropped");
+
+        // Register / app-info payload sizes.
+        check(Duml.registerPayload().length == 64, "register payload 64 bytes");
+        check(Duml.appInfoReply().length == 62, "app info reply 62 bytes");
+        check(Duml.registerPayload()[1] == 'A' && Duml.registerPayload()[3] == 'P', "APP marker");
+
+        // Link packet header + xor.
+        byte[] lp = DatalinkProtocol.linkPacket(5, 0x1234, 0x0100, new byte[]{1, 2, 3});
+        check(DatalinkProtocol.getU16(lp, 0) == (0x8000 | 11), "link header length field");
+        check(DatalinkProtocol.getU16(lp, 2) == 0x1234 && DatalinkProtocol.getU16(lp, 4) == 0x0100,
+                "link header session/seq");
+        int xor = 0; for (int i = 0; i < 7; i++) xor ^= lp[i] & 0xFF;
+        check((lp[7] & 0xFF) == xor, "link header xor byte");
+
+        // Handshake body: 2 + 3*11 + 5 = 40 bytes, documented channel values.
+        byte[] hs = DatalinkProtocol.handshakeBody(0x2000);
+        check(hs.length == 40, "handshake body 40 bytes");
+        check(DatalinkProtocol.getU16(hs, 0) == 0x2000, "handshake base seq");
+        check(hex(Arrays.copyOfRange(hs, 2, 13)).equals("64006400c0051400006400"),
+                "handshake channel block 1 matches protocol doc");
+        check(hex(Arrays.copyOfRange(hs, 13, 24)).equals("00019001c0051400006400"),
+                "handshake channel block 2 matches protocol doc");
+        check(hex(Arrays.copyOfRange(hs, 35, 40)).equals("0101040102"), "handshake tail");
+
+        // Ack body 26 bytes; routing header 12 bytes.
+        check(DatalinkProtocol.ackBody(1, 2, 3).length == 26, "ack body 26 bytes");
+        byte[] routing = DatalinkProtocol.routingHeader(0x100, 0x108, 7);
+        check(routing.length == 12 && DatalinkProtocol.getU16(routing, 0) == 0x100
+                && DatalinkProtocol.getU16(routing, 2) == 0x108 && routing[8] == 7 && routing[9] == 1,
+                "routing header fields");
+
+        // Private SEI stripping, including embedded 00 00 01 inside raw bytes.
+        byte[] sei = new byte[32];
+        sei[0] = 0; sei[1] = 0; sei[2] = 1; sei[3] = 6; sei[4] = (byte) 0xF0; sei[5] = 0x19;
+        sei[10] = 0; sei[11] = 0; sei[12] = 1; sei[13] = 0x67; // fake start code inside
+        sei[31] = (byte) 0x80;
+        byte[] sps = hex("0000000167640028acd940a02ff9701105000003001000000301e078c18cb0");
+        byte[] idr = hex("00000001658884");
+        byte[] au = concat(sei, sps, idr);
+        byte[] stripped = Nal.stripPrivateSei(au);
+        check(Arrays.equals(stripped, concat(sps, idr)), "private SEI removed by fixed length");
+        check(Nal.hasParameterSets(stripped), "SPS detected after SEI strip");
+        check(Nal.isKeyframe(stripped, Nal.CODEC_AVC), "IDR detected");
+        check(!Nal.isParameterSetsOnly(stripped, Nal.CODEC_AVC), "AU with slice is not PS-only");
+        check(Nal.isParameterSetsOnly(sps, Nal.CODEC_AVC), "SPS alone is PS-only");
+        check(Nal.extractAvcNal(stripped, 7) != null, "SPS extraction");
+        int[] ps = Nal.parameterSets(stripped);
+        check(ps != null && ps[0] == 0 && ps[1] == Nal.CODEC_AVC, "parameter set offset/codec");
+
+        // FrameAssembler: picture split across packets, SEI inside, P-frame before keyframe dropped.
+        List<byte[]> delivered = new ArrayList<>();
+        List<Boolean> keys = new ArrayList<>();
+        DatalinkProtocol.FrameAssembler asm = new DatalinkProtocol.FrameAssembler(
+                (data, key, codec) -> { delivered.add(data); keys.add(key); });
+        byte[] pFrame = hex("00000001419a");
+        asm.add(0x100, 1, picturePacket(pFrame), 0, picturePacket(pFrame).length);
+        check(delivered.isEmpty(), "P-frame before first keyframe dropped");
+        byte[] keyAu = concat(sei, sps, hex("0000000168ce38e2"), idr);
+        byte[] pkt = picturePacket(keyAu);
+        int half = pkt.length / 2;
+        asm.add(0x108, 2, pkt, 0, half);
+        check(delivered.isEmpty(), "partial keyframe not delivered");
+        asm.add(0x110, 2, pkt, half, pkt.length - half);
+        check(delivered.size() == 1 && keys.get(0), "split keyframe assembled and delivered");
+        check(Nal.indexOf(delivered.get(0), new byte[]{6, (byte) 0xF0, 0x19}, 0) < 0,
+                "delivered AU has no private SEI");
+        byte[] p2 = picturePacket(pFrame);
+        asm.add(0x118, 3, p2, 0, p2.length);
+        check(delivered.size() == 2 && !keys.get(1), "P-frame after sync delivered");
+        check(asm.keyframes == 1 && asm.delivered == 2, "assembler counters");
+
+        // Lost packet inside a picture: truncated, next picture still works.
+        byte[] big = picturePacket(concat(sps, idr, new byte[200]));
+        asm.add(0x120, 4, big, 0, 40);
+        asm.add(0x130, 4, big, 40, big.length - 40); // seq gap
+        check(asm.truncated >= 1, "lost packet counted as truncated");
+        byte[] p3 = picturePacket(pFrame);
+        asm.add(0x138, 5, p3, 0, p3.length);
+        check(delivered.size() == 3, "stream recovers after lost packet");
+
+        System.out.println("ALL " + checks + " CHECKS PASSED");
+    }
+
+    private static byte[] picturePacket(byte[] au) {
+        byte[] pkt = new byte[16 + au.length];
+        pkt[2] = 1; pkt[3] = (byte) 0xFF;
+        pkt[4] = (byte) au.length; pkt[5] = (byte) (au.length >>> 8);
+        pkt[6] = (byte) (au.length >>> 16); pkt[7] = (byte) (au.length >>> 24);
+        pkt[8] = (byte) 0x90; // 16-byte picture header (Nano)
+        System.arraycopy(au, 0, pkt, 16, au.length);
+        return pkt;
+    }
+
+    private static byte[] concat(byte[]... parts) {
+        int len = 0; for (byte[] p : parts) len += p.length;
+        byte[] out = new byte[len]; int pos = 0;
+        for (byte[] p : parts) { System.arraycopy(p, 0, out, pos, p.length); pos += p.length; }
+        return out;
+    }
+}
